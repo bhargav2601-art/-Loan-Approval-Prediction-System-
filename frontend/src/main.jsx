@@ -155,6 +155,15 @@ function App() {
     setView('apply');
   }
 
+  useEffect(() => {
+    if (!mobileOpen) return undefined;
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') setMobileOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileOpen]);
+
   const navItems = user
     ? [
         ['dashboard', user.role === 'user' ? 'Dashboard' : null],
@@ -191,16 +200,69 @@ function App() {
               <button className="primary-btn compact" onClick={() => { setAuthRole('admin'); setView('login'); }}>Admin Login</button>
             </>
           )}
-          <button className="icon-btn menu-btn" onClick={() => setMobileOpen(true)} aria-label="Menu"><Menu /></button>
+          <button
+            className="icon-btn menu-btn"
+            onClick={() => setMobileOpen(true)}
+            aria-label="Menu"
+            aria-expanded={mobileOpen}
+          >
+            <Menu />
+          </button>
         </div>
       </header>
 
       {mobileOpen && (
-        <div className="mobile-menu">
-          <button className="icon-btn close-menu" onClick={() => setMobileOpen(false)}><X /></button>
-          {(user ? navItems : [['landing', 'Home'], ['login', 'User Login'], ['admin-login', 'Admin Login']]).map(([key, label]) => (
-            <button key={key} onClick={() => { setView(key); setMobileOpen(false); }}>{label}</button>
-          ))}
+        <div
+          className="mobile-menu-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Navigation menu"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setMobileOpen(false);
+          }}
+        >
+          <div className="mobile-menu">
+            <div className="mobile-menu-head">
+              <span className="brand-inline"><Landmark size={18} /> SmartLoan AI</span>
+              <button className="icon-btn close-menu" onClick={() => setMobileOpen(false)} aria-label="Close menu"><X /></button>
+            </div>
+            {user && (
+              <div className="mobile-user-card">
+                <UserRound size={16} />
+                <div>
+                  <strong>{user.name}</strong>
+                  <span>{user.email}</span>
+                </div>
+              </div>
+            )}
+            <div className="mobile-menu-links">
+              {(user ? navItems : [['landing', 'Home'], ['login', 'User Login'], ['admin-login', 'Admin Login']]).map(([key, label]) => (
+                <button
+                  key={key}
+                  className={view === key ? 'active' : ''}
+                  onClick={() => {
+                    if (key === 'login') setAuthRole('user');
+                    if (key === 'admin-login') setAuthRole('admin');
+                    setView(key);
+                    setMobileOpen(false);
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {user && (
+              <button
+                className="secondary-btn mobile-logout-btn"
+                onClick={() => {
+                  setMobileOpen(false);
+                  logout();
+                }}
+              >
+                <LogOut size={16} /> Sign Out
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -406,8 +468,18 @@ function Dashboard({ user, history, onApply }) {
 
       {/* Charts */}
       <div className="analytics-grid">
-        <div className="panel"><h3>Approval distribution</h3><Doughnut data={doughnutData} options={{ cutout: '72%', plugins: { legend: { position: 'bottom' } } }} /></div>
-        <div className="panel"><h3>Risk score trend</h3><Bar data={barData} options={{ responsive: true, scales: { y: { min: 0, max: 100 } } }} /></div>
+        <div className="panel">
+          <h3>Approval distribution</h3>
+          <div className="chart-box chart-box-donut">
+            <Doughnut data={doughnutData} options={{ responsive: true, maintainAspectRatio: false, cutout: '70%', plugins: { legend: { position: 'bottom' } } }} />
+          </div>
+        </div>
+        <div className="panel">
+          <h3>Risk score trend</h3>
+          <div className="chart-box">
+            <Bar data={barData} options={{ responsive: true, maintainAspectRatio: false, scales: { y: { min: 0, max: 100 } } }} />
+          </div>
+        </div>
       </div>
 
       {/* Financial Health */}
@@ -448,10 +520,10 @@ function Stat({ icon: Icon, label, value, tone = 'blue' }) {
 function LoanRow({ loan }) {
   return (
     <div className="loan-row">
-      <div><strong>{currency(loan.loan_amount)}</strong><span>{loan.user_email || new Date(loan.created_at).toLocaleDateString()}</span></div>
-      <div><span>Credit</span><strong>{loan.credit_score}</strong></div>
-      <div><span>Risk</span><strong>{loan.risk_score}</strong></div>
-      <span className={`status ${(loan.status || '').toLowerCase().replace(/\s+/g, '-')}`}>{loan.status}</span>
+      <div className="loan-row-primary"><strong>{currency(loan.loan_amount)}</strong><span>{loan.user_email || new Date(loan.created_at).toLocaleDateString()}</span></div>
+      <div className="loan-row-metric"><span>Credit</span><strong className="num">{loan.credit_score}</strong></div>
+      <div className="loan-row-metric"><span>Risk</span><strong className="num">{loan.risk_score}</strong></div>
+      <span className={`status loan-row-status ${(loan.status || '').toLowerCase().replace(/\s+/g, '-')}`}>{loan.status}</span>
     </div>
   );
 }
@@ -467,12 +539,12 @@ function HistoryTable({ loans }) {
       </div>
       {loans.map((loan) => (
         <div className="admin-row user-history" key={loan.id}>
-          <span>{new Date(loan.created_at).toLocaleDateString()}</span>
-          <span>{currency(loan.loan_amount)}</span>
-          <span style={{textTransform:'capitalize'}}>{loan.employment_status || '—'}</span>
-          <span className={`status ${(loan.status || '').toLowerCase().replace(/\s+/g, '-')}`}>{loan.status}</span>
-          <span>{loan.risk_score}/100</span>
-          <span>{formatPercent(loan.confidence_score)}</span>
+          <span data-label="Date">{new Date(loan.created_at).toLocaleDateString()}</span>
+          <span data-label="Amount">{currency(loan.loan_amount)}</span>
+          <span data-label="Employment" style={{textTransform:'capitalize'}}>{loan.employment_status || '—'}</span>
+          <span data-label="Status"><span className={`status ${(loan.status || '').toLowerCase().replace(/\s+/g, '-')}`}>{loan.status}</span></span>
+          <span data-label="Risk">{loan.risk_score}/100</span>
+          <span data-label="Confidence">{formatPercent(loan.confidence_score)}</span>
         </div>
       ))}
     </div>
@@ -1494,9 +1566,24 @@ function Admin() {
         <Stat icon={XCircle} label="Rejected" value={stats.rejected} tone="red" />
       </div>
       <div className="analytics-grid">
-        <div className="panel"><h3>Approval vs rejection</h3><Doughnut data={data} options={{ cutout: '70%' }} /></div>
-        <div className="panel"><h3>Rejected income groups</h3><Bar data={incomeData} options={{ responsive: true }} /></div>
-        <div className="panel"><h3>Factor impact</h3><Bar data={factorData} options={{ responsive: true, indexAxis: 'y' }} /></div>
+        <div className="panel">
+          <h3>Approval vs rejection</h3>
+          <div className="chart-box chart-box-donut">
+            <Doughnut data={data} options={{ responsive: true, maintainAspectRatio: false, cutout: '70%', plugins: { legend: { position: 'bottom' } } }} />
+          </div>
+        </div>
+        <div className="panel">
+          <h3>Rejected income groups</h3>
+          <div className="chart-box">
+            <Bar data={incomeData} options={{ responsive: true, maintainAspectRatio: false }} />
+          </div>
+        </div>
+        <div className="panel">
+          <h3>Factor impact</h3>
+          <div className="chart-box">
+            <Bar data={factorData} options={{ responsive: true, maintainAspectRatio: false, indexAxis: 'y' }} />
+          </div>
+        </div>
         <div className="panel"><h3>High-risk users list</h3><div className="table-list">{stats.high_risk.length === 0 && <p className="muted">No high-risk applications yet.</p>}{stats.high_risk.map((loan) => <LoanRow key={loan.id} loan={loan} />)}</div></div>
       </div>
       <div className="panel">
@@ -1505,12 +1592,12 @@ function Admin() {
           <div className="admin-row header"><span>User ID</span><span>Email</span><span>Income</span><span>Loan</span><span>Result</span><span>Risk</span></div>
           {stats.applications.map((loan) => (
             <div className="admin-row" key={loan.id}>
-              <span>#{loan.user_id}</span>
-              <span>{loan.user_email}</span>
-              <span>{currency(loan.income)}</span>
-              <span>{currency(loan.loan_amount)}</span>
-              <span className={`status ${(loan.status || '').toLowerCase().replace(/\s+/g, '-')}`}>{loan.status}</span>
-              <span>{loan.risk_score}</span>
+              <span data-label="User ID">#{loan.user_id}</span>
+              <span data-label="Email" className="cell-email">{loan.user_email}</span>
+              <span data-label="Income">{currency(loan.income)}</span>
+              <span data-label="Loan">{currency(loan.loan_amount)}</span>
+              <span data-label="Result"><span className={`status ${(loan.status || '').toLowerCase().replace(/\s+/g, '-')}`}>{loan.status}</span></span>
+              <span data-label="Risk">{loan.risk_score}</span>
             </div>
           ))}
         </div>
