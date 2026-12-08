@@ -1,6 +1,8 @@
 # Database Documentation — SmartLoan AI
 
-SmartLoan AI uses **SQLite** via Python's `sqlite3` module ([app.py](../app.py), [db_setup.py](../db_setup.py)). Connections are managed with `@contextmanager def db()`, ensuring every transaction commits or rolls back and `conn.close()` runs deterministically in `finally`.
+SmartLoan AI uses **PostgreSQL 16** via `psycopg` (v3) and `psycopg_pool` ([db.py](../db.py), [app.py](../app.py), [db_setup.py](../db_setup.py)), migrated from the legacy `loan.db` SQLite store. Connections are pooled and managed with `@contextmanager def db()`, ensuring every transaction commits or rolls back deterministically.
+
+> See also: [DATABASE_ARCHITECTURE.md](./DATABASE_ARCHITECTURE.md), [POSTGRESQL_SETUP.md](./POSTGRESQL_SETUP.md), and [SQL_CRUD_GUIDE.md](./SQL_CRUD_GUIDE.md).
 
 ---
 

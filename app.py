@@ -1,19 +1,21 @@
 import hmac
 import json
+import logging
 import math
 import os
 import pickle
 import secrets
-import sqlite3
-from contextlib import contextmanager
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
-from flask import Flask, jsonify, request, send_from_directory, session, url_for
+from flask import Flask, g, jsonify, request, send_from_directory, session, url_for
 from werkzeug.exceptions import HTTPException
 from werkzeug.security import check_password_hash, generate_password_hash
+
+from db import check_connection, db, init_schema, pg_errors, reconfigure_database
+from logging_config import configure_logging, register_request_logging
 
 from risk_engine import (
     LOAN_TYPE_BASE_RATES,
@@ -100,6 +102,8 @@ app.config.update(
     SESSION_COOKIE_SAMESITE=os.getenv("SESSION_COOKIE_SAMESITE", "Lax"),
     SESSION_COOKIE_SECURE=IS_PRODUCTION or os.getenv("SESSION_COOKIE_SECURE", "false").strip().lower() == "true",
 )
+configure_logging(app, is_production=IS_PRODUCTION)
+register_request_logging(app)
 
 
 def load_model_bundle():
@@ -156,104 +160,13 @@ except Exception as exc:
     app.logger.exception("Model initialization failed: %s", exc)
 
 
-@contextmanager
-def db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    try:
-        with conn:
-            yield conn
-    finally:
-        conn.close()
-
-
 def init_db():
     with db() as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS users(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                email TEXT UNIQUE NOT NULL,
-                password_hash TEXT NOT NULL,
-                name TEXT,
-                role TEXT DEFAULT 'user',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS otp_logs(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                phone TEXT NOT NULL,
-                otp TEXT NOT NULL,
-                expires_at TIMESTAMP NOT NULL,
-                verified INTEGER DEFAULT 0,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS loans(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER,
-                income REAL NOT NULL,
-                credit_score INTEGER NOT NULL,
-                employment_status TEXT NOT NULL,
-                loan_amount REAL NOT NULL,
-                existing_loans REAL NOT NULL,
-                result TEXT NOT NULL,
-                approval_probability REAL NOT NULL,
-                risk_score REAL NOT NULL,
-                risk_category TEXT NOT NULL,
-                reasons TEXT NOT NULL,
-                suggestions TEXT NOT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY(user_id) REFERENCES users(id)
-            )
-            """
-        )
-
-        columns = {row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
-        if "phone" not in columns:
-            conn.execute("ALTER TABLE users ADD COLUMN phone TEXT")
-        if "email" not in columns:
-            conn.execute("ALTER TABLE users ADD COLUMN email TEXT")
-        if "password_hash" not in columns:
-            conn.execute("ALTER TABLE users ADD COLUMN password_hash TEXT")
-        if "role" not in columns:
-            conn.execute("ALTER TABLE users ADD COLUMN role TEXT DEFAULT 'user'")
-
-        loan_columns = {row["name"] for row in conn.execute("PRAGMA table_info(loans)").fetchall()}
-        loan_migrations = {
-            "employment_status": "ALTER TABLE loans ADD COLUMN employment_status TEXT DEFAULT 'salaried'",
-            "loan_amount": "ALTER TABLE loans ADD COLUMN loan_amount REAL DEFAULT 0",
-            "existing_loans": "ALTER TABLE loans ADD COLUMN existing_loans REAL DEFAULT 0",
-            "approval_probability": "ALTER TABLE loans ADD COLUMN approval_probability REAL DEFAULT 0",
-            "confidence_score": "ALTER TABLE loans ADD COLUMN confidence_score REAL DEFAULT 0",
-            "risk_category": "ALTER TABLE loans ADD COLUMN risk_category TEXT DEFAULT 'Moderate'",
-            "reasons": "ALTER TABLE loans ADD COLUMN reasons TEXT DEFAULT '[]'",
-            "suggestions": "ALTER TABLE loans ADD COLUMN suggestions TEXT DEFAULT '[]'",
-            "fraud_flags": "ALTER TABLE loans ADD COLUMN fraud_flags TEXT DEFAULT '[]'",
-            "loan_type": "ALTER TABLE loans ADD COLUMN loan_type TEXT DEFAULT 'Personal Loan'",
-            "previous_loan": "ALTER TABLE loans ADD COLUMN previous_loan TEXT DEFAULT 'No'",
-            "previous_loan_amount": "ALTER TABLE loans ADD COLUMN previous_loan_amount REAL DEFAULT 0",
-            "monthly_emi": "ALTER TABLE loans ADD COLUMN monthly_emi REAL DEFAULT 0",
-            "loan_tenure": "ALTER TABLE loans ADD COLUMN loan_tenure INTEGER DEFAULT 24",
-            "interest_rate": "ALTER TABLE loans ADD COLUMN interest_rate REAL DEFAULT 0",
-            "dti_ratio": "ALTER TABLE loans ADD COLUMN dti_ratio REAL DEFAULT 0",
-            "emi_to_income_ratio": "ALTER TABLE loans ADD COLUMN emi_to_income_ratio REAL DEFAULT 0",
-            "credit_utilization": "ALTER TABLE loans ADD COLUMN credit_utilization REAL DEFAULT 0",
-            "top_factors": "ALTER TABLE loans ADD COLUMN top_factors TEXT DEFAULT '[]'",
-        }
-        for column, statement in loan_migrations.items():
-            if column not in loan_columns:
-                conn.execute(statement)
+        init_schema(conn)
 
         legacy_employment_values = ("self" + "-employed", "self" + " employed")
         conn.execute(
-            "UPDATE loans SET employment_status='business' WHERE lower(employment_status) IN (?, ?)",
+            "UPDATE loans SET employment_status='business' WHERE lower(employment_status) IN (%s, %s)",
             legacy_employment_values,
         )
 
@@ -261,12 +174,12 @@ def init_db():
         admin_password = os.getenv("ADMIN_PASSWORD", "")
         if admin_email and admin_password:
             has_any_admin = conn.execute("SELECT 1 FROM users WHERE role='admin' LIMIT 1").fetchone()
-            existing_admin = conn.execute("SELECT id FROM users WHERE lower(email)=lower(?)", (admin_email,)).fetchone()
+            existing_admin = conn.execute("SELECT id FROM users WHERE lower(email)=lower(%s)", (admin_email,)).fetchone()
             if not has_any_admin and not existing_admin:
                 if IS_PRODUCTION and len(admin_password) < 12:
                     raise RuntimeError("Bootstrap ADMIN_PASSWORD must be at least 12 characters in production.")
                 conn.execute(
-                    "INSERT INTO users(email, password_hash, name, role) VALUES(?,?,?,?)",
+                    "INSERT INTO users(email, password_hash, name, role) VALUES(%s,%s,%s,%s)",
                     (admin_email, generate_password_hash(admin_password), "Bank Officer", "admin"),
                 )
 
@@ -274,10 +187,10 @@ def init_db():
             demo_email = os.getenv("DEMO_CUSTOMER_EMAIL", "").strip().lower()
             demo_password = os.getenv("DEMO_CUSTOMER_PASSWORD", "")
             if demo_email and demo_password:
-                existing_customer = conn.execute("SELECT id FROM users WHERE lower(email)=lower(?)", (demo_email,)).fetchone()
+                existing_customer = conn.execute("SELECT id FROM users WHERE lower(email)=lower(%s)", (demo_email,)).fetchone()
                 if not existing_customer:
                     conn.execute(
-                        "INSERT INTO users(email, password_hash, name, role, phone) VALUES(?,?,?,?,?)",
+                        "INSERT INTO users(email, password_hash, name, role, phone) VALUES(%s,%s,%s,%s,%s)",
                         (demo_email, generate_password_hash(demo_password), "Demo Customer", "user", "9876543210"),
                     )
 
@@ -290,8 +203,9 @@ def cors(response):
     if origin and origin in allowed:
         response.headers["Access-Control-Allow-Origin"] = origin
         response.headers["Access-Control-Allow-Credentials"] = "true"
-        response.headers["Access-Control-Allow-Headers"] = "Content-Type"
-        response.headers["Access-Control-Allow-Methods"] = "GET,POST,OPTIONS"
+        response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Request-ID"
+        response.headers["Access-Control-Allow-Methods"] = "GET,POST,PUT,PATCH,DELETE,OPTIONS"
+        response.headers["Access-Control-Expose-Headers"] = "X-Request-ID"
     return response
 
 
@@ -309,15 +223,39 @@ def wants_json_error():
 def handle_http_exception(error):
     if not wants_json_error():
         return error
-    app.logger.exception("HTTP error on %s: %s", request.path, error)
-    return jsonify({"error": error.description or "Request failed"}), error.code
+    app.logger.warning(
+        "HTTP %s on %s: %s",
+        error.code,
+        request.path,
+        error.description,
+        extra={"event": "http_exception", "status_code": error.code},
+    )
+    return jsonify({
+        "error": error.description or "Request failed",
+        "request_id": getattr(g, "request_id", None),
+    }), error.code
+
+
+@app.errorhandler(pg_errors.Error)
+def handle_database_exception(error):
+    app.logger.exception("PostgreSQL error on %s", request.path)
+    if wants_json_error():
+        return jsonify({
+            "error": "Database operation failed.",
+            "code": getattr(error, "sqlstate", None),
+            "request_id": getattr(g, "request_id", None),
+        }), 500
+    return ("Database operation failed", 500)
 
 
 @app.errorhandler(Exception)
 def handle_unexpected_exception(error):
     app.logger.exception("Unhandled server error on %s", request.path)
     if wants_json_error():
-        return jsonify({"error": "Internal server error"}), 500
+        return jsonify({
+            "error": "Internal server error",
+            "request_id": getattr(g, "request_id", None),
+        }), 500
     return ("Internal server error", 500)
 
 
@@ -331,7 +269,7 @@ def current_user():
     if not user_id:
         return None
     with db() as conn:
-        return conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+        return conn.execute("SELECT * FROM users WHERE id=%s", (user_id,)).fetchone()
 
 
 def require_user():
@@ -1260,15 +1198,17 @@ def register():
     if len(password) < 6:
         return jsonify({"error": "Password must be at least 6 characters."}), 400
 
-    with db() as conn:
-        existing = conn.execute("SELECT id FROM users WHERE lower(email)=lower(?)", (email,)).fetchone()
-        if existing:
-            return jsonify({"error": "An account already exists for this email."}), 409
-        conn.execute(
-            "INSERT INTO users(email, password_hash, name, role) VALUES(?,?,?,?)",
-            (email, generate_password_hash(password), name, "user"),
-        )
-        user = conn.execute("SELECT * FROM users WHERE lower(email)=lower(?)", (email,)).fetchone()
+    try:
+        with db() as conn:
+            existing = conn.execute("SELECT id FROM users WHERE lower(email)=lower(%s)", (email,)).fetchone()
+            if existing:
+                return jsonify({"error": "An account already exists for this email."}), 409
+            user = conn.execute(
+                "INSERT INTO users(email, password_hash, name, role) VALUES(%s,%s,%s,%s) RETURNING *",
+                (email, generate_password_hash(password), name, "user"),
+            ).fetchone()
+    except pg_errors.UniqueViolation:
+        return jsonify({"error": "An account already exists for this email."}), 409
 
     session.clear()
     session["user_id"] = user["id"]
@@ -1286,7 +1226,7 @@ def login():
         return jsonify({"error": "Invalid login role."}), 400
 
     with db() as conn:
-        user = conn.execute("SELECT * FROM users WHERE lower(email)=lower(?)", (email,)).fetchone()
+        user = conn.execute("SELECT * FROM users WHERE lower(email)=lower(%s)", (email,)).fetchone()
 
     if not user or not user["password_hash"] or not check_password_hash(user["password_hash"], password):
         return jsonify({"error": "Invalid email or password."}), 401
@@ -1306,12 +1246,12 @@ def send_otp():
         return jsonify({"error": "Enter a valid phone number."}), 400
 
     otp = f"{secrets.randbelow(900000) + 100000}"
-    expires_at = (datetime.utcnow() + timedelta(minutes=5)).isoformat(timespec="seconds")
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=5)
 
     with db() as conn:
-        conn.execute("UPDATE otp_logs SET verified=-1 WHERE phone=? AND verified=0", (phone,))
+        conn.execute("UPDATE otp_logs SET verified=-1 WHERE phone=%s AND verified=0", (phone,))
         conn.execute(
-            "INSERT INTO otp_logs(phone, otp, expires_at) VALUES(?,?,?)",
+            "INSERT INTO otp_logs(phone, otp, expires_at) VALUES(%s,%s,%s)",
             (phone, otp, expires_at),
         )
 
@@ -1333,12 +1273,12 @@ def verify_otp():
     if len(phone) < 10 or len(otp) != 6 or not otp.isdigit():
         return jsonify({"error": "Invalid phone number or OTP."}), 400
 
-    now = datetime.utcnow().isoformat(timespec="seconds")
+    now = datetime.now(timezone.utc)
     with db() as conn:
         otp_row = conn.execute(
             """
             SELECT * FROM otp_logs
-            WHERE phone=? AND verified=0 AND expires_at >= ?
+            WHERE phone=%s AND verified=0 AND expires_at >= %s
             ORDER BY created_at DESC
             LIMIT 1
             """,
@@ -1347,15 +1287,17 @@ def verify_otp():
         if not otp_row or not hmac.compare_digest(str(otp_row["otp"]), otp):
             return jsonify({"error": "Invalid OTP or OTP expired."}), 401
 
-        conn.execute("UPDATE otp_logs SET verified=1 WHERE id=?", (otp_row["id"],))
-        user = conn.execute("SELECT * FROM users WHERE phone=? AND role='user' ORDER BY id DESC LIMIT 1", (phone,)).fetchone()
+        conn.execute("UPDATE otp_logs SET verified=1 WHERE id=%s", (otp_row["id"],))
+        user = conn.execute(
+            "SELECT * FROM users WHERE phone=%s AND role='user' ORDER BY id DESC LIMIT 1",
+            (phone,),
+        ).fetchone()
         if not user:
             email = f"{phone}@otp.smartloan.local"
-            conn.execute(
-                "INSERT INTO users(email, password_hash, name, role, phone) VALUES(?,?,?,?,?)",
+            user = conn.execute(
+                "INSERT INTO users(email, password_hash, name, role, phone) VALUES(%s,%s,%s,%s,%s) RETURNING *",
                 (email, "", f"Customer {phone[-4:]}", "user", phone),
-            )
-            user = conn.execute("SELECT * FROM users WHERE phone=? AND role='user' ORDER BY id DESC LIMIT 1", (phone,)).fetchone()
+            ).fetchone()
 
     session.clear()
     session["user_id"] = user["id"]
@@ -1392,15 +1334,16 @@ def predict():
         return jsonify({"error": "Internal server error"}), 500
 
     with db() as conn:
-        conn.execute(
+        inserted = conn.execute(
             """
             INSERT INTO loans(
                 user_id, income, credit_score, employment_status, loan_amount, existing_loans,
-                loan_type, previous_loan, previous_loan_amount, monthly_emi, loan_tenure, interest_rate,
+                loan_type, previous_loan, previous_loan_amount, age, monthly_emi, loan_tenure, interest_rate,
                 dti_ratio, emi_to_income_ratio, credit_utilization,
                 result, approval_probability, confidence_score, risk_score, risk_category,
                 reasons, suggestions, fraud_flags, top_factors
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            RETURNING id, created_at
             """,
             (
                 user["id"],
@@ -1412,6 +1355,7 @@ def predict():
                 result["inputs"]["loan_type"],
                 result["inputs"]["previous_loan"],
                 result["inputs"]["previous_loan_amount"],
+                result["inputs"].get("age", 30),
                 result["inputs"]["monthly_emi"],
                 result["inputs"]["loan_tenure"],
                 result["inputs"]["interest_rate"],
@@ -1428,7 +1372,13 @@ def predict():
                 json.dumps(result["fraud_flags"]),
                 json.dumps(result["top_factors"]),
             ),
-        )
+        ).fetchone()
+    result["id"] = inserted["id"]
+    result["created_at"] = (
+        inserted["created_at"].isoformat()
+        if hasattr(inserted["created_at"], "isoformat")
+        else inserted["created_at"]
+    )
 
     return jsonify(result)
 
@@ -1622,6 +1572,14 @@ def get_model_insights():
         ), 500
 
 
+def _serialize_timestamp(value):
+    if value is None:
+        return None
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return str(value)
+
+
 def loan_to_dict(row):
     return {
         "id": row["id"],
@@ -1650,8 +1608,25 @@ def loan_to_dict(row):
         "suggestions": json.loads(row["suggestions"]),
         "fraud_flags": json.loads(row["fraud_flags"] or "[]"),
         "top_factors": json.loads(row["top_factors"] or "[]") if "top_factors" in row.keys() else [],
-        "created_at": row["created_at"],
+        "review_notes": row.get("review_notes") or "",
+        "created_at": _serialize_timestamp(row["created_at"]),
+        "updated_at": _serialize_timestamp(row.get("updated_at")),
+        "deleted_at": _serialize_timestamp(row.get("deleted_at")),
     }
+
+
+@app.get("/api/health")
+def health():
+    db_status = check_connection()
+    model_ready = MODEL is not None and MODEL_LOAD_ERROR is None
+    ok = bool(db_status.get("ok")) and model_ready
+    return jsonify({
+        "status": "ok" if ok else "degraded",
+        "database": db_status,
+        "model_ready": model_ready,
+        "environment": APP_ENV,
+        "request_id": getattr(g, "request_id", None),
+    }), (200 if ok else 503)
 
 
 @app.get("/api/history")
@@ -1662,11 +1637,39 @@ def history():
     user, error = require_role("user")
     if error:
         return error
+
+    status_filter = (request.args.get("status") or "").strip()
+    sort_key = (request.args.get("sort") or "newest").strip().lower()
+    order_map = {
+        "newest": "created_at DESC, id DESC",
+        "oldest": "created_at ASC, id ASC",
+        "risk_desc": "risk_score DESC, created_at DESC",
+        "amount_desc": "loan_amount DESC, created_at DESC",
+    }
+    if sort_key not in order_map:
+        return jsonify({"error": "Invalid sort option."}), 400
+
+    limit_raw = request.args.get("limit")
+    offset_raw = request.args.get("offset", "0")
+    try:
+        offset = max(0, int(offset_raw))
+        limit = max(1, min(500, int(limit_raw))) if limit_raw is not None else None
+    except ValueError:
+        return jsonify({"error": "limit and offset must be integers."}), 400
+
+    clauses = ["user_id=%s", "deleted_at IS NULL"]
+    params: list = [user["id"]]
+    if status_filter:
+        clauses.append("result=%s")
+        params.append(status_filter)
+
+    sql = f"SELECT * FROM loans WHERE {' AND '.join(clauses)} ORDER BY {order_map[sort_key]}"
+    if limit is not None:
+        sql += " LIMIT %s OFFSET %s"
+        params.extend([limit, offset])
+
     with db() as conn:
-        rows = conn.execute(
-            "SELECT * FROM loans WHERE user_id=? ORDER BY created_at DESC",
-            (user["id"],),
-        ).fetchall()
+        rows = conn.execute(sql, tuple(params)).fetchall()
     loans = [loan_to_dict(row) for row in rows]
     approved = sum(1 for item in loans if item["status"] in {"Approved", "Low Risk"})
     risky = sum(1 for item in loans if item["status"] in {"Manual Approval", "Manual Review", "Risky", "Medium Risk"})
@@ -1674,6 +1677,244 @@ def history():
     avg_confidence = round(sum(item["confidence_score"] for item in loans) / len(loans), 1) if loans else 0
     avg_risk = round(sum(item["risk_score"] for item in loans) / len(loans), 1) if loans else 0
     return jsonify({"loans": loans, "stats": {"total": len(loans), "approved": approved, "risky": risky, "rejected": rejected, "avg_confidence": avg_confidence, "avg_risk": avg_risk}})
+
+
+def _fetch_loan_with_owner(conn, loan_id: int):
+    return conn.execute(
+        """
+        SELECT l.*, u.email AS user_email, u.name AS user_name
+        FROM loans l
+        LEFT JOIN users u ON u.id = l.user_id
+        WHERE l.id=%s
+        """,
+        (loan_id,),
+    ).fetchone()
+
+
+@app.get("/api/loans/<int:loan_id>")
+def get_loan(loan_id: int):
+    user, error = require_user()
+    if error:
+        return error
+
+    with db() as conn:
+        row = _fetch_loan_with_owner(conn, loan_id)
+
+    if not row or (user["role"] != "admin" and row["deleted_at"] is not None):
+        return jsonify({"error": "Loan application not found."}), 404
+    if user["role"] != "admin" and row["user_id"] != user["id"]:
+        return jsonify({"error": "Access Denied – Unauthorized Role"}), 403
+
+    payload = loan_to_dict(row)
+    payload["user_id"] = row["user_id"]
+    payload["user_email"] = row.get("user_email") or "legacy-user"
+    payload["user_name"] = row.get("user_name") or "Customer"
+    return jsonify({"loan": payload})
+
+
+@app.route("/api/loans/<int:loan_id>", methods=["PATCH", "PUT"])
+def update_loan(loan_id: int):
+    user, error = require_user()
+    if error:
+        return error
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or not payload:
+        return jsonify({"error": "Request body must be a non-empty JSON object."}), 400
+
+    with db() as conn:
+        existing = _fetch_loan_with_owner(conn, loan_id)
+        if not existing or existing["deleted_at"] is not None:
+            return jsonify({"error": "Loan application not found."}), 404
+        if user["role"] != "admin" and existing["user_id"] != user["id"]:
+            return jsonify({"error": "Access Denied – Unauthorized Role"}), 403
+
+        if user["role"] == "admin":
+            allowed_statuses = {"Approved", "Manual Approval", "Rejected"}
+            next_status = payload.get("status")
+            next_notes = payload.get("review_notes")
+            if next_status is None and next_notes is None:
+                return jsonify({"error": "Provide 'status' or 'review_notes' to update."}), 422
+            if next_status is not None and next_status not in allowed_statuses:
+                return jsonify({"error": f"Invalid status. Allowed: {sorted(allowed_statuses)}"}), 422
+
+            updated = conn.execute(
+                """
+                UPDATE loans
+                SET result = COALESCE(%s, result),
+                    review_notes = COALESCE(%s, review_notes),
+                    reviewed_by = %s,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s AND deleted_at IS NULL
+                RETURNING *
+                """,
+                (next_status, str(next_notes).strip() if next_notes is not None else None, user["id"], loan_id),
+            ).fetchone()
+            return jsonify({"loan": loan_to_dict(updated), "message": "Loan review updated."})
+
+        # Customer update: allow updating review_notes and/or re-evaluating loan fields atomically
+        recalc_keys = {
+            "income", "credit_score", "employment_status", "loan_amount", "existing_loans",
+            "loan_type", "previous_loan", "previous_loan_amount", "loan_tenure",
+            "loan_tenure_months", "loan_tenure_years", "age", "company_name", "work_experience",
+        }
+        has_recalc = any(k in payload for k in recalc_keys)
+        next_notes = str(payload["review_notes"]).strip() if "review_notes" in payload else existing.get("review_notes") or ""
+
+        if not has_recalc and "review_notes" not in payload:
+            return jsonify({"error": "No editable loan fields provided."}), 422
+
+        if not has_recalc:
+            updated = conn.execute(
+                """
+                UPDATE loans
+                SET review_notes = %s,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s AND user_id = %s AND deleted_at IS NULL
+                RETURNING *
+                """,
+                (next_notes, loan_id, user["id"]),
+            ).fetchone()
+            return jsonify({"loan": loan_to_dict(updated), "message": "Loan note updated."})
+
+        existing_age = existing.get("age")
+        fallback_age = existing_age if existing_age and existing_age >= 20 else 30
+        merged_input = {
+            "age": payload.get("age", fallback_age),
+            "income": payload.get("income", existing["income"]),
+            "credit_score": payload.get("credit_score", existing["credit_score"]),
+            "employment_status": payload.get("employment_status", existing["employment_status"]),
+            "loan_amount": payload.get("loan_amount", existing["loan_amount"]),
+            "existing_loans": payload.get("existing_loans", existing["existing_loans"]),
+            "loan_type": payload.get("loan_type", existing["loan_type"]),
+            "previous_loan": payload.get("previous_loan", existing["previous_loan"]),
+            "previous_loan_amount": payload.get("previous_loan_amount", existing["previous_loan_amount"]),
+        }
+        if any(k in payload for k in ("loan_tenure", "loan_tenure_months", "loan_tenure_years")):
+            for k in ("loan_tenure", "loan_tenure_months", "loan_tenure_years"):
+                if k in payload:
+                    merged_input[k] = payload[k]
+        else:
+            merged_input["loan_tenure_months"] = existing["loan_tenure"]
+
+        if merged_input["employment_status"] == "salaried":
+            merged_input.setdefault("company_name", payload.get("company_name", "Verified Employer"))
+            merged_input.setdefault("work_experience", payload.get("work_experience", 3))
+
+        try:
+            recalculated = prediction_payload(merged_input)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 422
+
+        updated = conn.execute(
+            """
+            UPDATE loans
+            SET income=%s, credit_score=%s, employment_status=%s, loan_amount=%s, existing_loans=%s,
+                loan_type=%s, previous_loan=%s, previous_loan_amount=%s, age=%s, monthly_emi=%s, loan_tenure=%s,
+                interest_rate=%s, dti_ratio=%s, emi_to_income_ratio=%s, credit_utilization=%s,
+                result=%s, approval_probability=%s, confidence_score=%s, risk_score=%s, risk_category=%s,
+                reasons=%s, suggestions=%s, fraud_flags=%s, top_factors=%s, review_notes=%s,
+                updated_at=CURRENT_TIMESTAMP
+            WHERE id=%s AND user_id=%s AND deleted_at IS NULL
+            RETURNING *
+            """,
+            (
+                recalculated["inputs"]["income"],
+                recalculated["inputs"]["credit_score"],
+                recalculated["inputs"]["employment_status"],
+                recalculated["inputs"]["loan_amount"],
+                recalculated["inputs"]["existing_loans"],
+                recalculated["inputs"]["loan_type"],
+                recalculated["inputs"]["previous_loan"],
+                recalculated["inputs"]["previous_loan_amount"],
+                recalculated["inputs"].get("age", fallback_age),
+                recalculated["inputs"]["monthly_emi"],
+                recalculated["inputs"]["loan_tenure"],
+                recalculated["inputs"]["interest_rate"],
+                recalculated["inputs"]["dti_ratio"],
+                recalculated["inputs"]["emi_to_income_ratio"],
+                recalculated["inputs"]["credit_utilization"],
+                recalculated["status"],
+                recalculated["approval_probability"],
+                recalculated["confidence_score"],
+                recalculated["risk_score"],
+                recalculated["risk_category"],
+                json.dumps(recalculated["reasons"]),
+                json.dumps(recalculated["suggestions"]),
+                json.dumps(recalculated["fraud_flags"]),
+                json.dumps(recalculated["top_factors"]),
+                next_notes,
+                loan_id,
+                user["id"],
+            ),
+        ).fetchone()
+    return jsonify({"loan": loan_to_dict(updated), "message": "Loan application updated and re-scored."})
+
+
+@app.delete("/api/loans/<int:loan_id>")
+def delete_loan(loan_id: int):
+    user, error = require_user()
+    if error:
+        return error
+
+    hard_delete = request.args.get("hard", "false").strip().lower() == "true"
+    if hard_delete and user["role"] != "admin":
+        return jsonify({"error": "Only administrators can permanently hard-delete loan records."}), 403
+
+    with db() as conn:
+        existing = conn.execute("SELECT id, user_id, deleted_at FROM loans WHERE id=%s", (loan_id,)).fetchone()
+        if not existing:
+            return jsonify({"error": "Loan application not found."}), 404
+        if user["role"] != "admin" and existing["user_id"] != user["id"]:
+            return jsonify({"error": "Access Denied – Unauthorized Role"}), 403
+
+        if hard_delete:
+            deleted = conn.execute("DELETE FROM loans WHERE id=%s RETURNING id", (loan_id,)).fetchone()
+            return jsonify({"message": "Loan permanently deleted.", "deleted_id": deleted["id"], "mode": "hard"})
+
+        if existing["deleted_at"] is not None:
+            return jsonify({"error": "Loan application not found."}), 404
+
+        soft_deleted = conn.execute(
+            """
+            UPDATE loans
+            SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+            WHERE id = %s AND deleted_at IS NULL
+            RETURNING id, deleted_at
+            """,
+            (loan_id,),
+        ).fetchone()
+        return jsonify({
+            "message": "Loan moved to archive (soft-deleted).",
+            "deleted_id": soft_deleted["id"],
+            "deleted_at": _serialize_timestamp(soft_deleted["deleted_at"]),
+            "mode": "soft",
+        })
+
+
+@app.patch("/api/loans/<int:loan_id>/restore")
+def restore_loan(loan_id: int):
+    user, error = require_user()
+    if error:
+        return error
+
+    with db() as conn:
+        existing = conn.execute("SELECT id, user_id, deleted_at FROM loans WHERE id=%s", (loan_id,)).fetchone()
+        if not existing or existing["deleted_at"] is None:
+            return jsonify({"error": "Archived loan application not found."}), 404
+        if user["role"] != "admin" and existing["user_id"] != user["id"]:
+            return jsonify({"error": "Access Denied – Unauthorized Role"}), 403
+
+        restored = conn.execute(
+            """
+            UPDATE loans
+            SET deleted_at = NULL, updated_at = CURRENT_TIMESTAMP
+            WHERE id = %s
+            RETURNING *
+            """,
+            (loan_id,),
+        ).fetchone()
+    return jsonify({"loan": loan_to_dict(restored), "message": "Loan application restored."})
 
 
 @app.post("/api/chat")
@@ -1686,7 +1927,7 @@ def chat():
     message = normalize_chat_message(request.get_json(force=True).get("message", ""))
     with db() as conn:
         row = conn.execute(
-            "SELECT * FROM loans WHERE user_id=? ORDER BY created_at DESC LIMIT 1",
+            "SELECT * FROM loans WHERE user_id=%s AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1",
             (user["id"],),
         ).fetchone()
 
@@ -1738,6 +1979,7 @@ def admin_stats():
             SELECT l.*, u.email, u.name
             FROM loans l
             LEFT JOIN users u ON u.id = l.user_id
+            WHERE l.deleted_at IS NULL
             ORDER BY l.created_at DESC
             """
         ).fetchall()
@@ -1748,6 +1990,18 @@ def admin_stats():
             WHERE email IS NOT NULL AND email != ''
             GROUP BY lower(email)
             HAVING COUNT(*) > 1
+            """
+        ).fetchall()
+        status_breakdown_rows = conn.execute(
+            """
+            SELECT result AS status,
+                   COUNT(*) AS count,
+                   ROUND(AVG(risk_score)::numeric, 1) AS avg_risk,
+                   ROUND(AVG(loan_amount)::numeric, 2) AS avg_loan_amount
+            FROM loans
+            WHERE deleted_at IS NULL
+            GROUP BY result
+            ORDER BY count DESC
             """
         ).fetchall()
 
@@ -1801,7 +2055,50 @@ def admin_stats():
         "income_groups": income_groups,
         "factor_impact": factor_impact,
         "employment_distribution": employment_distribution,
+        "status_breakdown": [
+            {
+                "status": row["status"],
+                "count": int(row["count"]),
+                "avg_risk": float(row["avg_risk"] or 0),
+                "avg_loan_amount": float(row["avg_loan_amount"] or 0),
+            }
+            for row in status_breakdown_rows
+        ],
     })
+
+
+@app.delete("/api/admin/users/<int:target_user_id>")
+def admin_delete_user(target_user_id: int):
+    admin_user, error = require_role("admin")
+    if error:
+        return error
+    if admin_user["id"] == target_user_id:
+        return jsonify({"error": "Cannot delete the currently logged-in admin account."}), 400
+
+    cascade = request.args.get("cascade", "false").strip().lower() == "true"
+    try:
+        with db() as conn:
+            target = conn.execute("SELECT id, email FROM users WHERE id=%s", (target_user_id,)).fetchone()
+            if not target:
+                return jsonify({"error": "User not found."}), 404
+
+            deleted_loans = 0
+            if cascade:
+                removed = conn.execute("DELETE FROM loans WHERE user_id=%s RETURNING id", (target_user_id,)).fetchall()
+                deleted_loans = len(removed)
+
+            conn.execute("DELETE FROM users WHERE id=%s", (target_user_id,))
+            return jsonify({
+                "message": "User deleted.",
+                "deleted_user_id": target_user_id,
+                "deleted_loans_count": deleted_loans,
+                "cascade": cascade,
+            })
+    except pg_errors.ForeignKeyViolation:
+        return jsonify({
+            "error": "Cannot delete user because linked loan records exist (ON DELETE RESTRICT). Pass ?cascade=true to remove loans in the same transaction.",
+            "sqlstate": "23503",
+        }), 409
 
 
 @app.route("/", defaults={"path": ""})

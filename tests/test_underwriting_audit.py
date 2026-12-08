@@ -2,15 +2,14 @@ from __future__ import annotations
 
 import logging
 import os
-import shutil
 import subprocess
 import sys
-import tempfile
 import unittest
-from pathlib import Path
 from unittest.mock import patch
 
 import app
+import db
+import logging_config
 import risk_engine
 import underwriting_engine
 import underwriting_rules
@@ -27,12 +26,11 @@ def standard_emi(principal: float, annual_rate: float, tenure_months: int) -> fl
 class UnderwritingAuditTestCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls._tmpdir = tempfile.TemporaryDirectory()
-        cls._orig_db_path = app.DB_PATH
-        tmp_db = Path(cls._tmpdir.name) / "test_loan.db"
-        shutil.copy(app.BASE_DIR / "loan.db", tmp_db)
-        app.DB_PATH = tmp_db
+        cls.test_db_url = db.get_database_url(for_tests=True)
+        app.reconfigure_database(cls.test_db_url)
         app.init_db()
+        with app.db() as conn:
+            conn.execute("TRUNCATE TABLE loans, otp_logs, users RESTART IDENTITY CASCADE")
         cls.client = app.app.test_client()
         cls.test_user_email = "audit.user@example.com"
         cls.test_user_password = "AuditUser!2026"
@@ -44,8 +42,8 @@ class UnderwritingAuditTestCase(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls) -> None:
-        app.DB_PATH = cls._orig_db_path
-        cls._tmpdir.cleanup()
+        db.close_pool()
+        app.reconfigure_database(None)
 
     def _base_salaried(self, **overrides) -> dict:
         payload = {
@@ -305,29 +303,32 @@ class UnderwritingAuditTestCase(unittest.TestCase):
         self.assertIn("APP_SECRET", proc.stderr)
 
     def test_init_db_never_resets_admin_password_or_seeds_prod_defaults(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp_db = Path(tmpdir) / "isolated.db"
-            orig_db = app.DB_PATH
-            try:
-                app.DB_PATH = tmp_db
-                with patch.object(app, "IS_PRODUCTION", True):
-                    app.init_db()
-                    with app.db() as conn:
-                        count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-                    self.assertEqual(count, 0)
+        try:
+            with app.db() as conn:
+                conn.execute("TRUNCATE TABLE loans, otp_logs, users RESTART IDENTITY CASCADE")
+            with patch.object(app, "IS_PRODUCTION", True):
+                app.init_db()
+                with app.db() as conn:
+                    count = conn.execute("SELECT COUNT(*) AS count FROM users").fetchone()["count"]
+                self.assertEqual(count, 0)
 
-                with patch.dict(os.environ, {"ADMIN_EMAIL": "secadmin@bank.test", "ADMIN_PASSWORD": "InitialStrongPassword!123"}):
-                    app.init_db()
-                    with app.db() as conn:
-                        first_hash = conn.execute("SELECT password_hash FROM users WHERE email='secadmin@bank.test'").fetchone()["password_hash"]
+            with patch.dict(os.environ, {"ADMIN_EMAIL": "secadmin@bank.test", "ADMIN_PASSWORD": "InitialStrongPassword!123"}):
+                app.init_db()
+                with app.db() as conn:
+                    first_hash = conn.execute("SELECT password_hash FROM users WHERE email='secadmin@bank.test'").fetchone()["password_hash"]
 
-                with patch.dict(os.environ, {"ADMIN_EMAIL": "secadmin@bank.test", "ADMIN_PASSWORD": "DifferentPassword!999"}):
-                    app.init_db()
-                    with app.db() as conn:
-                        second_hash = conn.execute("SELECT password_hash FROM users WHERE email='secadmin@bank.test'").fetchone()["password_hash"]
-                self.assertEqual(first_hash, second_hash)
-            finally:
-                app.DB_PATH = orig_db
+            with patch.dict(os.environ, {"ADMIN_EMAIL": "secadmin@bank.test", "ADMIN_PASSWORD": "DifferentPassword!999"}):
+                app.init_db()
+                with app.db() as conn:
+                    second_hash = conn.execute("SELECT password_hash FROM users WHERE email='secadmin@bank.test'").fetchone()["password_hash"]
+            self.assertEqual(first_hash, second_hash)
+        finally:
+            with app.db() as conn:
+                conn.execute("TRUNCATE TABLE loans, otp_logs, users RESTART IDENTITY CASCADE")
+            self.client.post(
+                "/api/register",
+                json={"name": "Audit User", "email": self.test_user_email, "password": self.test_user_password},
+            )
 
     def test_cors_allowlist_enforcement(self) -> None:
         with patch.dict(os.environ, {"CORS_ALLOWED_ORIGINS": "https://app.smartloan.example"}):
@@ -403,6 +404,100 @@ class UnderwritingAuditTestCase(unittest.TestCase):
         self.assertNotIn("73451", joined)
         self.assertNotIn("2500000", joined)
         self.assertNotIn(str(app.app.secret_key), joined)
+        masked = db.mask_database_url("postgresql://smartloan_user:SuperSecretPass99@127.0.0.1:5432/smartloan_db")
+        self.assertNotIn("SuperSecretPass99", masked)
+        self.assertIn("***", masked)
+        redacted = logging_config.sanitize_mapping({"password": "abc", "otp": "123456", "loan_type": "Home Loan"})
+        self.assertEqual(redacted["password"], "***REDACTED***")
+        self.assertEqual(redacted["otp"], "***REDACTED***")
+        self.assertEqual(redacted["loan_type"], "Home Loan")
+
+    def test_postgres_health_and_correlation_id_propagation(self) -> None:
+        resp = self.client.get("/api/health", headers={"X-Request-ID": "trace-health-001"})
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertEqual(data["status"], "ok")
+        self.assertTrue(data["database"]["ok"])
+        self.assertTrue(data["model_ready"])
+        self.assertEqual(resp.headers.get("X-Request-ID"), "trace-health-001")
+        self.assertEqual(data["request_id"], "trace-health-001")
+
+    def test_full_postgresql_crud_rbac_and_constraints(self) -> None:
+        from werkzeug.security import generate_password_hash
+
+        # Create user & duplicate constraint (409)
+        u_client = app.app.test_client()
+        other_client = app.app.test_client()
+        admin_client = app.app.test_client()
+
+        r1 = u_client.post("/api/register", json={"name": "Owner", "email": "owner.crud@example.com", "password": "OwnerPass!123"})
+        self.assertEqual(r1.status_code, 200)
+        owner_id = r1.get_json()["user"]["id"]
+
+        r_dup = u_client.post("/api/register", json={"name": "Owner", "email": "owner.crud@example.com", "password": "OwnerPass!123"})
+        self.assertEqual(r_dup.status_code, 409)
+
+        r2 = other_client.post("/api/register", json={"name": "Other", "email": "other.crud@example.com", "password": "OtherPass!123"})
+        self.assertEqual(r2.status_code, 200)
+
+        with app.db() as conn:
+            conn.execute(
+                "INSERT INTO users(email, password_hash, name, role) VALUES(%s,%s,%s,%s) ON CONFLICT (email) DO NOTHING",
+                ("admin.crud@example.com", generate_password_hash("AdminPass!123"), "Admin Officer", "admin"),
+            )
+
+        # CREATE loan
+        pred = u_client.post("/api/predict", json=self._base_salaried(), headers={"X-Request-ID": "e2e-create-01"})
+        self.assertEqual(pred.status_code, 200)
+        self.assertEqual(pred.headers.get("X-Request-ID"), "e2e-create-01")
+        loan_id = pred.get_json()["id"]
+        self.assertIsInstance(loan_id, int)
+
+        # READ single + RBAC isolation
+        self.assertEqual(u_client.get(f"/api/loans/{loan_id}").status_code, 200)
+        self.assertEqual(other_client.get(f"/api/loans/{loan_id}").status_code, 403)
+        self.assertEqual(u_client.get("/api/loans/999999").status_code, 404)
+
+        # READ history filters
+        filtered = u_client.get("/api/history?status=Approved&sort=amount_desc&limit=5")
+        self.assertEqual(filtered.status_code, 200)
+        self.assertEqual(len(filtered.get_json()["loans"]), 1)
+
+        # UPDATE (customer re-score + notes)
+        upd = u_client.patch(f"/api/loans/{loan_id}", json={"loan_amount": 1500000, "review_notes": "Adjusted amount"})
+        self.assertEqual(upd.status_code, 200)
+        self.assertEqual(upd.get_json()["loan"]["loan_amount"], 1500000.0)
+        self.assertEqual(upd.get_json()["loan"]["review_notes"], "Adjusted amount")
+        self.assertEqual(other_client.patch(f"/api/loans/{loan_id}", json={"review_notes": "Tamper"}).status_code, 403)
+
+        # DELETE (non-admin hard delete blocked 403, soft delete 200, restore 200)
+        self.assertEqual(u_client.delete(f"/api/loans/{loan_id}?hard=true").status_code, 403)
+        soft_del = u_client.delete(f"/api/loans/{loan_id}")
+        self.assertEqual(soft_del.status_code, 200)
+        self.assertEqual(soft_del.get_json()["mode"], "soft")
+        self.assertEqual(u_client.get(f"/api/loans/{loan_id}").status_code, 404)
+        restored = u_client.patch(f"/api/loans/{loan_id}/restore")
+        self.assertEqual(restored.status_code, 200)
+        self.assertIsNone(restored.get_json()["loan"]["deleted_at"])
+
+        # Admin stats (JOIN + GROUP BY), admin review, FK ON DELETE RESTRICT (409), cascade delete
+        login_admin = admin_client.post("/api/login", json={"email": "admin.crud@example.com", "password": "AdminPass!123", "role": "admin"})
+        self.assertEqual(login_admin.status_code, 200)
+        stats = admin_client.get("/api/admin/stats")
+        self.assertEqual(stats.status_code, 200)
+        self.assertTrue(len(stats.get_json()["status_breakdown"]) >= 1)
+
+        admin_upd = admin_client.patch(f"/api/loans/{loan_id}", json={"status": "Manual Approval", "review_notes": "Officer verified"})
+        self.assertEqual(admin_upd.status_code, 200)
+        self.assertEqual(admin_upd.get_json()["loan"]["status"], "Manual Approval")
+
+        fk_block = admin_client.delete(f"/api/admin/users/{owner_id}")
+        self.assertEqual(fk_block.status_code, 409)
+        self.assertEqual(fk_block.get_json()["sqlstate"], "23503")
+
+        fk_cascade = admin_client.delete(f"/api/admin/users/{owner_id}?cascade=true")
+        self.assertEqual(fk_cascade.status_code, 200)
+        self.assertEqual(fk_cascade.get_json()["deleted_loans_count"], 1)
 
 
 if __name__ == "__main__":

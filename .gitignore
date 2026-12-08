@@ -27,6 +27,8 @@ loan.db
 
 # Logs & uploaded files
 *.log
+*.log.*
+logs/
 uploads/
 npm-debug.log*
 yarn-debug.log*

@@ -20,18 +20,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { Line, Bar } from 'react-chartjs-2';
-
-const API_BASE = import.meta.env.VITE_API_BASE || '';
-
-async function api(path, options = {}) {
-  const response = await fetch(`${API_BASE}${path}`, {
-    credentials: 'include',
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
-    ...options,
-  });
-  if (!response.ok && response.status !== 409) throw new Error(`API error: ${response.statusText}`);
-  return response.json();
-}
+import { api } from './apiClient';
 
 const LoanDashboard = ({ result, originalData }) => {
   const [suggestions, setSuggestions] = useState([]);

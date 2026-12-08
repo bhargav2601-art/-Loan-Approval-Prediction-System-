@@ -45,24 +45,11 @@ import {
   Tooltip,
 } from 'chart.js';
 import { Bar, Doughnut } from 'react-chartjs-2';
+import { API_BASE, api, setUnauthorizedHandler } from './apiClient';
+import { ErrorBoundary } from './ErrorBoundary';
 import './styles.css';
 
 ChartJS.register(ArcElement, BarElement, CategoryScale, LinearScale, Tooltip, Legend);
-
-const API_BASE = import.meta.env.VITE_API_BASE || '';
-
-async function api(path, options = {}) {
-  const response = await fetch(`${API_BASE}${path}`, {
-    credentials: 'include',
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
-    ...options,
-  });
-  const data = await response.json();
-  if (!response.ok) {
-    throw new Error(data.error || 'Something went wrong');
-  }
-  return data;
-}
 
 function resolveAssetUrl(path) {
   if (!path) return '';
@@ -98,6 +85,14 @@ function App() {
   const [latestFormData, setLatestFormData] = useState(null);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [formResetToken, setFormResetToken] = useState(0);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setUser(null);
+      setView('login');
+    });
+    return () => setUnauthorizedHandler(null);
+  }, []);
 
   useEffect(() => {
     api('/api/me')
@@ -1717,4 +1712,8 @@ function ModelInsights() {
   );
 }
 
-createRoot(document.getElementById('root')).render(<App />);
+createRoot(document.getElementById('root')).render(
+  <ErrorBoundary>
+    <App />
+  </ErrorBoundary>
+);
