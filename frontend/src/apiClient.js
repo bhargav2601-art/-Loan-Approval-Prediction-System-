@@ -4,6 +4,15 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_DIAGNOSTIC_ENTRIES = 25;
 const diagnosticHistory = [];
 let unauthorizedHandler = null;
+let csrfToken = null;
+
+export function setCsrfToken(token) {
+  csrfToken = typeof token === 'string' && token ? token : null;
+}
+
+export function clearCsrfToken() {
+  csrfToken = null;
+}
 
 export class ApiError extends Error {
   constructor(message, { status = 0, code = null, requestId = null, payload = null, cause = undefined } = {}) {
@@ -75,6 +84,15 @@ export async function api(path, options = {}) {
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const signal = userSignal ? AbortSignal.any([userSignal, timeoutSignal]) : timeoutSignal;
 
+  const requestHeaders = {
+    'Content-Type': 'application/json',
+    'X-Request-ID': clientRequestId,
+    ...(customHeaders || {}),
+  };
+  if (csrfToken && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+    requestHeaders['X-CSRF-Token'] = csrfToken;
+  }
+
   let response;
   try {
     response = await fetch(`${API_BASE}${path}`, {
@@ -82,11 +100,7 @@ export async function api(path, options = {}) {
       ...fetchOptions,
       method,
       signal,
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Request-ID': clientRequestId,
-        ...(customHeaders || {}),
-      },
+      headers: requestHeaders,
     });
   } catch (err) {
     const durationMs = Math.round((performance.now() - startedAt) * 100) / 100;
@@ -144,7 +158,8 @@ export async function api(path, options = {}) {
       });
     }
 
-    if (response.status === 401 && !path.includes('/login') && !path.includes('/verify_otp') && unauthorizedHandler) {
+    if (response.status === 401 && !path.includes('/login') && !path.includes('/verify_otp') && !path.includes('/change-password') && !path.includes('/recovery-questions') && !path.includes('/request-email-change') && unauthorizedHandler) {
+      clearCsrfToken();
       unauthorizedHandler(serverRequestId);
     }
 
@@ -170,6 +185,13 @@ export async function api(path, options = {}) {
     console.debug(`[SmartLoan API] ${method} ${path} -> ${response.status} (${durationMs}ms)`, {
       requestId: serverRequestId,
     });
+  }
+
+  if (data && typeof data.csrf_token === 'string' && data.csrf_token) {
+    setCsrfToken(data.csrf_token);
+  }
+  if (path === '/api/logout') {
+    clearCsrfToken();
   }
 
   return data;

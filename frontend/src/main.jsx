@@ -9,15 +9,21 @@ import {
   BarChart3,
   Bot,
   Briefcase,
+  Building2,
+  Calendar,
+  Camera,
   CheckCircle2,
   ChevronRight,
   CircleDollarSign,
   Clock3,
   Edit3,
   Eye,
+  EyeOff,
   GraduationCap,
   Heart,
+  HelpCircle,
   Info,
+  KeyRound,
   Landmark,
   LockKeyhole,
   LogOut,
@@ -72,19 +78,33 @@ function formatPercent(value) {
 }
 
 function routeToView(pathname) {
+  const params = new URLSearchParams(window.location.search);
+  if (params.get('reset_token')) return 'reset-password';
   if (pathname === '/model-insights') return 'model-insights';
+  if (pathname === '/register') return 'register';
+  if (pathname === '/login') return 'login';
+  if (pathname === '/forgot-password') return 'forgot-password';
+  if (pathname === '/reset-password') return 'reset-password';
   return 'landing';
 }
 
 function viewToRoute(view) {
   if (view === 'model-insights') return '/model-insights';
+  if (view === 'register') return '/register';
+  if (view === 'login') return '/login';
+  if (view === 'forgot-password') return '/forgot-password';
+  if (view === 'reset-password') return '/reset-password';
   return '/';
 }
 
 function App() {
+  const initialParams = useMemo(() => new URLSearchParams(window.location.search), []);
   const [user, setUser] = useState(null);
   const [view, setView] = useState(() => routeToView(window.location.pathname));
-  const [authRole, setAuthRole] = useState('user');
+  const [authNotice, setAuthNotice] = useState('');
+  const [prefillEmail, setPrefillEmail] = useState('');
+  const [resetTokenFromUrl] = useState(() => initialParams.get('reset_token') || '');
+  const [emailVerifyToken] = useState(() => initialParams.get('email_verify_token') || '');
   const [history, setHistory] = useState({ loans: [], stats: { total: 0, approved: 0, risky: 0, rejected: 0 } });
   const [latestResult, setLatestResult] = useState(null);
   const [latestFormData, setLatestFormData] = useState(null);
@@ -104,7 +124,9 @@ function App() {
       .then((data) => {
         if (data.user) {
           setUser(data.user);
-          if (window.location.pathname === '/model-insights' && data.user.role === 'admin') {
+          if (initialParams.get('email_verify_token')) {
+            setView('profile');
+          } else if (window.location.pathname === '/model-insights' && data.user.role === 'admin') {
             setView('model-insights');
           } else {
             setView(data.user.role === 'admin' ? 'admin' : 'dashboard');
@@ -122,7 +144,7 @@ function App() {
 
   useEffect(() => {
     const nextPath = viewToRoute(view);
-    if (window.location.pathname !== nextPath) {
+    if (window.location.pathname !== nextPath && !window.location.search) {
       window.history.replaceState({}, '', nextPath);
     }
   }, [view]);
@@ -140,17 +162,16 @@ function App() {
   async function logout() {
     await api('/api/logout', { method: 'POST', body: '{}' });
     setUser(null);
+    setAuthNotice('You have been signed out.');
     setHistory({ loans: [], stats: { total: 0, approved: 0, risky: 0, rejected: 0 } });
     setLatestResult(null);
     setLatestFormData(null);
-    setView('landing');
+    setView('login');
   }
 
   function startNewApplication() {
     setLatestResult(null);
     setLatestFormData(null);
-    window.localStorage.clear();
-    window.sessionStorage.clear();
     setFormResetToken((current) => current + 1);
     setView('apply');
   }
@@ -191,13 +212,13 @@ function App() {
         <div className="top-actions">
           {user ? (
             <>
-              <span className="user-pill"><UserRound size={16} /> {user.name}</span>
+              <span className="user-pill"><UserRound size={16} /> {user.full_name || user.name}</span>
               <button className="icon-btn" onClick={logout} aria-label="Logout"><LogOut size={18} /></button>
             </>
           ) : (
             <>
-              <button className="ghost-btn" onClick={() => { setAuthRole('user'); setView('login'); }}>User Login</button>
-              <button className="primary-btn compact" onClick={() => { setAuthRole('admin'); setView('login'); }}>Admin Login</button>
+              <button className="ghost-btn" onClick={() => { setAuthNotice(''); setView('register'); }}>Create Account</button>
+              <button className="primary-btn compact" onClick={() => { setAuthNotice(''); setView('login'); }}>Sign In</button>
             </>
           )}
           <button
@@ -230,19 +251,18 @@ function App() {
               <div className="mobile-user-card">
                 <UserRound size={16} />
                 <div>
-                  <strong>{user.name}</strong>
+                  <strong>{user.full_name || user.name}</strong>
                   <span>{user.email}</span>
                 </div>
               </div>
             )}
             <div className="mobile-menu-links">
-              {(user ? navItems : [['landing', 'Home'], ['login', 'User Login'], ['admin-login', 'Admin Login']]).map(([key, label]) => (
+              {(user ? navItems : [['landing', 'Home'], ['login', 'Sign In'], ['register', 'Create Account']]).map(([key, label]) => (
                 <button
                   key={key}
                   className={view === key ? 'active' : ''}
                   onClick={() => {
-                    if (key === 'login') setAuthRole('user');
-                    if (key === 'admin-login') setAuthRole('admin');
+                    setAuthNotice('');
                     setView(key);
                     setMobileOpen(false);
                   }}
@@ -267,9 +287,46 @@ function App() {
       )}
 
       <main>
-        {view === 'landing' && <Landing onStart={() => setView('login')} />}
-        {view === 'login' && <Login initialRole={authRole} onAuthed={(nextUser) => { setUser(nextUser); setView(nextUser.role === 'admin' ? 'admin' : 'dashboard'); }} />}
-        {view === 'admin-login' && <Login initialRole="admin" onAuthed={(nextUser) => { setUser(nextUser); setView(nextUser.role === 'admin' ? 'admin' : 'dashboard'); }} />}
+        {view === 'landing' && <Landing onStart={() => setView('login')} onRegister={() => setView('register')} />}
+        {view === 'login' && (
+          <Login
+            initialEmail={prefillEmail}
+            notice={authNotice}
+            onAuthed={(nextUser) => {
+              setAuthNotice('');
+              setUser(nextUser);
+              setView(nextUser.role === 'admin' ? 'admin' : 'dashboard');
+            }}
+            onCreateAccount={() => { setAuthNotice(''); setView('register'); }}
+            onForgotPassword={() => { setAuthNotice(''); setView('forgot-password'); }}
+          />
+        )}
+        {view === 'register' && (
+          <Register
+            onRegistered={(registeredEmail, msg) => {
+              setPrefillEmail(registeredEmail);
+              setAuthNotice(msg || 'Account created successfully. Please sign in.');
+              setView('login');
+            }}
+            onSignIn={() => { setAuthNotice(''); setView('login'); }}
+          />
+        )}
+        {view === 'forgot-password' && (
+          <ForgotPassword
+            onBackToLogin={() => setView('login')}
+            onEnterResetToken={() => setView('reset-password')}
+          />
+        )}
+        {view === 'reset-password' && (
+          <ResetPassword
+            initialToken={resetTokenFromUrl}
+            onResetSuccess={(msg) => {
+              setAuthNotice(msg || 'Password reset successfully. Please sign in.');
+              setView('login');
+            }}
+            onBackToLogin={() => setView('login')}
+          />
+        )}
         {view === 'dashboard' && user?.role === 'user' && (
           <Dashboard
             user={user}
@@ -285,7 +342,16 @@ function App() {
         )}
         {view === 'apply' && user?.role === 'user' && <LoanForm resetToken={formResetToken} onResult={(result, formData) => { setLatestResult(result); setLatestFormData(formData); refreshHistory(); setView('result'); }} />}
         {view === 'result' && user?.role === 'user' && <Result result={latestResult || history.loans[0]} onApply={startNewApplication} onBack={() => setView('dashboard')} />}
-        {view === 'profile' && user && <Profile user={user} onLogout={logout} />}
+        {view === 'profile' && user && (
+          <Profile
+            user={user}
+            onUserUpdated={setUser}
+            onLogout={logout}
+            onForgotPassword={() => setView('forgot-password')}
+            onResetPassword={() => setView('reset-password')}
+            initialEmailVerifyToken={emailVerifyToken}
+          />
+        )}
         {view === 'admin' && user?.role === 'admin' && <Admin currentUser={user} />}
         {view === 'model-insights' && user?.role === 'admin' && <ModelInsights />}
         {user && ((['dashboard', 'apply', 'result'].includes(view) && user.role !== 'user') || (['admin', 'model-insights'].includes(view) && user.role !== 'admin')) && <AccessDenied user={user} />}
@@ -296,7 +362,7 @@ function App() {
   );
 }
 
-function Landing({ onStart }) {
+function Landing({ onStart, onRegister }) {
   const features = [
     [Activity, 'Credit scoring', 'Instant approval assessment powered by a trained underwriting model.'],
     [ShieldCheck, 'Explainable factors', 'Clear financial reasons and actionable next steps for every case.'],
@@ -311,8 +377,8 @@ function Landing({ onStart }) {
         <h1>Clearer loan decisions, backed by real math.</h1>
         <p>Evaluate borrower affordability, credit quality, and policy rules in seconds—with transparent explanations for every approved, manual, or declined application.</p>
         <div className="hero-actions">
-          <button className="primary-btn" onClick={onStart}>Get Started <ArrowRight size={17} /></button>
-          <button className="secondary-btn" onClick={onStart}>Sign In</button>
+          <button className="primary-btn" onClick={onStart}>Sign In <ArrowRight size={17} /></button>
+          <button className="secondary-btn" onClick={onRegister}>Create Account</button>
         </div>
       </div>
       <div className="hero-panel">
@@ -350,39 +416,55 @@ function Landing({ onStart }) {
   );
 }
 
+function PasswordInput({ value, onChange, placeholder = 'Enter password', autoComplete = 'current-password', id }) {
+  const [visible, setVisible] = useState(false);
+  return (
+    <div className="input-icon input-password">
+      <LockKeyhole size={18} />
+      <input
+        id={id}
+        type={visible ? 'text' : 'password'}
+        value={value}
+        onChange={onChange}
+        placeholder={placeholder}
+        autoComplete={autoComplete}
+        required
+      />
+      <button
+        type="button"
+        className="password-toggle"
+        onClick={() => setVisible((v) => !v)}
+        aria-label={visible ? 'Hide password' : 'Show password'}
+      >
+        {visible ? <EyeOff size={17} /> : <Eye size={17} />}
+      </button>
+    </div>
+  );
+}
 
-function Login({ initialRole = 'user', onAuthed }) {
-  const [role, setRole] = useState(initialRole);
-  const [mode, setMode] = useState('login');
-  const [form, setForm] = useState({
-    name: '',
-    email: '',
-    password: '',
-  });
+function Login({ initialEmail = '', notice = '', onAuthed, onCreateAccount, onForgotPassword }) {
+  const [email, setEmail] = useState(initialEmail);
+  const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
-  function update(key, value) {
-    setForm((current) => ({ ...current, [key]: value }));
-  }
-
-  function switchRole(nextRole) {
-    setRole(nextRole);
-    setError('');
-    setMode('login');
-    setForm({ name: '', email: '', password: '' });
-  }
+  useEffect(() => {
+    if (initialEmail) setEmail(initialEmail);
+  }, [initialEmail]);
 
   async function submit(event) {
     event.preventDefault();
     setError('');
+    if (!email.trim() || !password) {
+      setError('Enter both your email address and password.');
+      return;
+    }
     setLoading(true);
     try {
-      const path = mode === 'register' ? '/api/register' : '/api/login';
-      const payload = mode === 'register'
-        ? { name: form.name, email: form.email, password: form.password }
-        : { email: form.email, password: form.password, role };
-      const data = await api(path, { method: 'POST', body: JSON.stringify(payload) });
+      const data = await api('/api/login', {
+        method: 'POST',
+        body: JSON.stringify({ email: email.trim(), password }),
+      });
       onAuthed(data.user);
     } catch (err) {
       setError(err.message);
@@ -391,52 +473,327 @@ function Login({ initialRole = 'user', onAuthed }) {
     }
   }
 
-  const adminTitle = 'Admin Portal';
-  const userTitle = 'Welcome Back';
-  const adminDesc = 'Access the admin dashboard to manage loan applications and view analytics.';
-  const userDesc = 'Sign in or create an account to apply for loans and manage your applications.';
+  return (
+    <section className="auth-wrap">
+      <div className="auth-card">
+        <span className="eyebrow"><LockKeyhole size={16} /> Secure sign in</span>
+        <h2>Sign in to SmartLoan AI</h2>
+        <p>Use your registered email and password. Your account workspace loads automatically.</p>
+
+        {notice && <div className="success-banner"><CheckCircle2 size={16} /> <span>{notice}</span></div>}
+
+        <form onSubmit={submit}>
+          <label htmlFor="login-email">Email address</label>
+          <div className="input-icon">
+            <Mail size={18} />
+            <input
+              id="login-email"
+              type="email"
+              value={email}
+              onChange={(event) => setEmail(event.target.value)}
+              placeholder="name@example.com"
+              autoComplete="email"
+              required
+            />
+          </div>
+
+          <div className="label-row">
+            <label htmlFor="login-password">Password</label>
+            <button type="button" className="text-link" onClick={onForgotPassword}>Forgot Password?</button>
+          </div>
+          <PasswordInput
+            id="login-password"
+            value={password}
+            onChange={(event) => setPassword(event.target.value)}
+            placeholder="Enter your password"
+            autoComplete="current-password"
+          />
+
+          {error && <div className="error"><XCircle size={16} /> {error}</div>}
+          <button className="primary-btn full" type="submit" disabled={loading}>
+            {loading ? <span className="spinner" /> : 'Sign In'}
+          </button>
+        </form>
+
+        <div className="auth-footer">
+          <span>New to SmartLoan AI?</span>
+          <button type="button" className="text-link" onClick={onCreateAccount}>Create Account</button>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function Register({ onRegistered, onSignIn }) {
+  const [form, setForm] = useState({
+    full_name: '',
+    email: '',
+    password: '',
+    confirm_password: '',
+  });
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+
+  function update(key, value) {
+    setForm((current) => ({ ...current, [key]: value }));
+  }
+
+  async function submit(event) {
+    event.preventDefault();
+    setError('');
+    if (!form.full_name.trim() || !form.email.trim() || !form.password || !form.confirm_password) {
+      setError('All registration fields are required.');
+      return;
+    }
+    if (form.password !== form.confirm_password) {
+      setError('Passwords do not match.');
+      return;
+    }
+    setLoading(true);
+    try {
+      const data = await api('/api/register', {
+        method: 'POST',
+        body: JSON.stringify({
+          full_name: form.full_name.trim(),
+          email: form.email.trim(),
+          password: form.password,
+          confirm_password: form.confirm_password,
+        }),
+      });
+      onRegistered(data.user?.email || form.email.trim(), data.message);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  }
 
   return (
     <section className="auth-wrap">
       <div className="auth-card">
-        <span className="eyebrow"><LockKeyhole size={16} /> Secure authentication</span>
-        <h2>{role === 'admin' ? adminTitle : userTitle}</h2>
-        <p>{role === 'admin' ? adminDesc : userDesc}</p>
-
-        <div className="segmented">
-          <button className={role === 'user' ? 'selected' : ''} onClick={() => switchRole('user')} type="button"><UserRound size={16} /> User</button>
-          <button className={role === 'admin' ? 'selected' : ''} onClick={() => switchRole('admin')} type="button"><ShieldCheck size={16} /> Admin</button>
-        </div>
+        <span className="eyebrow"><UserPlus size={16} /> Member registration</span>
+        <h2>Create your account</h2>
+        <p>Register as a SmartLoan AI member to evaluate loans and manage your profile.</p>
 
         <form onSubmit={submit}>
-          {role === 'user' && (
-            <div className="mode-switch compact-switch">
-              <button className={mode === 'login' ? 'active' : ''} onClick={() => setMode('login')} type="button">Sign In</button>
-              <button className={mode === 'register' ? 'active' : ''} onClick={() => setMode('register')} type="button">Register</button>
-            </div>
-          )}
-          
-          {mode === 'register' && role === 'user' && (
-            <>
-              <label>Full name</label>
-              <div className="input-icon"><UserPlus size={18} /><input value={form.name} onChange={(event) => update('name', event.target.value)} placeholder="Enter your full name" /></div>
-            </>
-          )}
-          
-          <label>Email address</label>
-          <div className="input-icon"><Mail size={18} /><input type="email" value={form.email} onChange={(event) => update('email', event.target.value)} placeholder={role === 'admin' ? "Enter admin credentials" : "name@example.com"} /></div>
-          
-          <label>Password</label>
-          <div className="input-icon"><LockKeyhole size={18} /><input type="password" value={form.password} onChange={(event) => update('password', event.target.value)} placeholder="Enter password" /></div>
-          
+          <label htmlFor="reg-name">Full Name</label>
+          <div className="input-icon">
+            <UserPlus size={18} />
+            <input
+              id="reg-name"
+              type="text"
+              value={form.full_name}
+              onChange={(event) => update('full_name', event.target.value)}
+              placeholder="Enter your full name"
+              autoComplete="name"
+              required
+            />
+          </div>
+
+          <label htmlFor="reg-email">Email Address</label>
+          <div className="input-icon">
+            <Mail size={18} />
+            <input
+              id="reg-email"
+              type="email"
+              value={form.email}
+              onChange={(event) => update('email', event.target.value)}
+              placeholder="name@example.com"
+              autoComplete="email"
+              required
+            />
+          </div>
+
+          <label htmlFor="reg-password">Password</label>
+          <PasswordInput
+            id="reg-password"
+            value={form.password}
+            onChange={(event) => update('password', event.target.value)}
+            placeholder="Min 8 chars, upper, lower, number, symbol"
+            autoComplete="new-password"
+          />
+
+          <label htmlFor="reg-confirm">Confirm Password</label>
+          <PasswordInput
+            id="reg-confirm"
+            value={form.confirm_password}
+            onChange={(event) => update('confirm_password', event.target.value)}
+            placeholder="Re-enter your password"
+            autoComplete="new-password"
+          />
+
           {error && <div className="error"><XCircle size={16} /> {error}</div>}
-          <button className="primary-btn full" disabled={loading}>
-            {loading ? <span className="spinner" /> : mode === 'register' ? 'Create Account' : "Sign In as " + (role === 'admin' ? 'Admin' : 'User')}
+          <button className="primary-btn full" type="submit" disabled={loading}>
+            {loading ? <span className="spinner" /> : 'Create Account'}
           </button>
         </form>
+
+        <div className="auth-footer">
+          <span>Already have an account?</span>
+          <button type="button" className="text-link" onClick={onSignIn}>Sign In</button>
+        </div>
       </div>
     </section>
   );
+}
+
+function ForgotPassword({ onBackToLogin, onEnterResetToken }) {
+  const [email, setEmail] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [status, setStatus] = useState(null);
+
+  async function submit(event) {
+    event.preventDefault();
+    setError('');
+    setStatus(null);
+    setLoading(true);
+    try {
+      const data = await api('/api/forgot-password', {
+        method: 'POST',
+        body: JSON.stringify({ email: email.trim() }),
+      });
+      setStatus(data);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return (
+    <section className="auth-wrap">
+      <div className="auth-card">
+        <span className="eyebrow"><KeyRound size={16} /> Account recovery</span>
+        <h2>Reset your password</h2>
+        <p>Enter your registered email address to request a single-use password reset link.</p>
+
+        <form onSubmit={submit}>
+          <label htmlFor="forgot-email">Registered Email Address</label>
+          <div className="input-icon">
+            <Mail size={18} />
+            <input
+              id="forgot-email"
+              type="email"
+              value={email}
+              onChange={(event) => setEmail(event.target.value)}
+              placeholder="name@example.com"
+              autoComplete="email"
+              required
+            />
+          </div>
+
+          {error && <div className="error"><XCircle size={16} /> {error}</div>}
+          {status && (
+            <div className={status.email_delivery_configured ? 'success-banner' : 'warning-banner'}>
+              <span>{status.message}</span>
+            </div>
+          )}
+
+          <button className="primary-btn full" type="submit" disabled={loading}>
+            {loading ? <span className="spinner" /> : 'Request Reset Link'}
+          </button>
+        </form>
+
+        <div className="auth-footer">
+          <button type="button" className="text-link" onClick={onEnterResetToken}>Have a reset token?</button>
+          <button type="button" className="text-link" onClick={onBackToLogin}>Back to Sign In</button>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function ResetPassword({ initialToken = '', onResetSuccess, onBackToLogin }) {
+  const [token, setToken] = useState(initialToken);
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+
+  async function submit(event) {
+    event.preventDefault();
+    setError('');
+    if (newPassword !== confirmPassword) {
+      setError('Passwords do not match.');
+      return;
+    }
+    setLoading(true);
+    try {
+      const data = await api('/api/reset-password', {
+        method: 'POST',
+        body: JSON.stringify({
+          token: token.trim(),
+          new_password: newPassword,
+          confirm_password: confirmPassword,
+        }),
+      });
+      if (window.location.search) {
+        window.history.replaceState({}, '', '/login');
+      }
+      onResetSuccess(data.message);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return (
+    <section className="auth-wrap">
+      <div className="auth-card">
+        <span className="eyebrow"><KeyRound size={16} /> Password reset</span>
+        <h2>Choose a new password</h2>
+        <p>Enter your reset token and choose a strong new password.</p>
+
+        <form onSubmit={submit}>
+          <label htmlFor="reset-token">Reset Token</label>
+          <div className="input-icon">
+            <KeyRound size={18} />
+            <input
+              id="reset-token"
+              type="text"
+              value={token}
+              onChange={(event) => setToken(event.target.value)}
+              placeholder="Paste single-use reset token"
+              required
+            />
+          </div>
+
+          <label htmlFor="reset-new-pw">New Password</label>
+          <PasswordInput
+            id="reset-new-pw"
+            value={newPassword}
+            onChange={(event) => setNewPassword(event.target.value)}
+            placeholder="Min 8 chars, upper, lower, number, symbol"
+            autoComplete="new-password"
+          />
+
+          <label htmlFor="reset-confirm-pw">Confirm New Password</label>
+          <PasswordInput
+            id="reset-confirm-pw"
+            value={confirmPassword}
+            onChange={(event) => updateConfirm(event)}
+            placeholder="Re-enter new password"
+            autoComplete="new-password"
+          />
+
+          {error && <div className="error"><XCircle size={16} /> {error}</div>}
+          <button className="primary-btn full" type="submit" disabled={loading}>
+            {loading ? <span className="spinner" /> : 'Update Password'}
+          </button>
+        </form>
+
+        <div className="auth-footer">
+          <button type="button" className="text-link" onClick={onBackToLogin}>Back to Sign In</button>
+        </div>
+      </div>
+    </section>
+  );
+
+  function updateConfirm(event) {
+    setConfirmPassword(event.target.value);
+  }
 }
 function Dashboard({ user, history, onApply, onRefresh, onViewLoan }) {
   const stats = history.stats;
@@ -1612,35 +1969,603 @@ function AccessDenied({ user }) {
   );
 }
 
-function Profile({ user, onLogout }) {
+function Profile({ user, onUserUpdated, onLogout, onForgotPassword, onResetPassword, initialEmailVerifyToken = '' }) {
+  const [profile, setProfile] = useState(user);
+  const [form, setForm] = useState({
+    full_name: user.full_name || user.name || '',
+    age: user.age ? String(user.age) : '',
+    date_of_birth: user.date_of_birth || '',
+    bank_name: user.bank_name || '',
+    account_holder_name: user.account_holder_name || '',
+    profile_picture: user.profile_picture || '',
+  });
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [profileMsg, setProfileMsg] = useState('');
+  const [profileError, setProfileError] = useState('');
+
+  // Email change verification state
+  const [showEmailChange, setShowEmailChange] = useState(Boolean(initialEmailVerifyToken));
+  const [emailChangeForm, setEmailChangeForm] = useState({ new_email: '', current_password: '', token: initialEmailVerifyToken });
+  const [emailMsg, setEmailMsg] = useState('');
+  const [emailError, setEmailError] = useState('');
+  const [savingEmail, setSavingEmail] = useState(false);
+
+  // Change password state
+  const [pwForm, setPwForm] = useState({ current_password: '', new_password: '', confirm_password: '' });
+  const [pwMsg, setPwMsg] = useState('');
+  const [pwError, setPwError] = useState('');
+  const [savingPw, setSavingPw] = useState(false);
+
+  // Recovery questions state
+  const [catalog, setCatalog] = useState([]);
+  const [configuredQuestions, setConfiguredQuestions] = useState([]);
+  const [recoverySlots, setRecoverySlots] = useState([
+    { question_key: 'favourite_colour', answer: '' },
+    { question_key: 'favourite_celebrity', answer: '' },
+    { question_key: 'favourite_movie', answer: '' },
+  ]);
+  const [recoveryPassword, setRecoveryPassword] = useState('');
+  const [recoveryMsg, setRecoveryMsg] = useState('');
+  const [recoveryError, setRecoveryError] = useState('');
+  const [savingRecovery, setSavingRecovery] = useState(false);
+
+  // Recovery verify check state
+  const [verifyAnswers, setVerifyAnswers] = useState({});
+  const [verifyMsg, setVerifyMsg] = useState('');
+  const [verifyError, setVerifyError] = useState('');
+  const [verifyingRecovery, setVerifyingRecovery] = useState(false);
+
+  async function loadProfileData() {
+    const [profData, recData] = await Promise.all([
+      api('/api/profile'),
+      api('/api/profile/recovery-questions'),
+    ]);
+    if (profData.profile) {
+      setProfile(profData.profile);
+      setForm({
+        full_name: profData.profile.full_name || profData.profile.name || '',
+        age: profData.profile.age ? String(profData.profile.age) : '',
+        date_of_birth: profData.profile.date_of_birth || '',
+        bank_name: profData.profile.bank_name || '',
+        account_holder_name: profData.profile.account_holder_name || '',
+        profile_picture: profData.profile.profile_picture || '',
+      });
+      if (onUserUpdated) onUserUpdated(profData.profile);
+    }
+    const cat = recData.catalog || [];
+    const conf = recData.configured_questions || [];
+    setCatalog(cat);
+    setConfiguredQuestions(conf);
+    if (conf.length >= 3) {
+      setRecoverySlots(conf.map((item) => ({ question_key: item.question_key, answer: '' })));
+    } else if (cat.length >= 3) {
+      setRecoverySlots([
+        { question_key: cat[0].key, answer: '' },
+        { question_key: cat[1].key, answer: '' },
+        { question_key: cat[2].key, answer: '' },
+      ]);
+    }
+  }
+
+  useEffect(() => {
+    loadProfileData().catch((err) => setProfileError(err.message));
+  }, []);
+
+  function handleAvatarFile(event) {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+      setProfileError('Profile picture must be a PNG, JPEG, or WEBP image.');
+      return;
+    }
+    if (file.size > 240_000) {
+      setProfileError('Profile picture file must be 240 KB or smaller.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setProfileError('');
+        setForm((current) => ({ ...current, profile_picture: reader.result }));
+      }
+    };
+    reader.readAsDataURL(file);
+  }
+
+  async function saveProfile(event) {
+    event.preventDefault();
+    setProfileMsg('');
+    setProfileError('');
+    setSavingProfile(true);
+    try {
+      const data = await api('/api/profile', {
+        method: 'PUT',
+        body: JSON.stringify({
+          full_name: form.full_name.trim(),
+          age: form.age ? Number(form.age) : null,
+          date_of_birth: form.date_of_birth || '',
+          bank_name: form.bank_name.trim(),
+          account_holder_name: form.account_holder_name.trim(),
+          profile_picture: form.profile_picture.trim(),
+        }),
+      });
+      setProfile(data.profile);
+      if (onUserUpdated) onUserUpdated(data.profile);
+      setProfileMsg(data.message || 'Profile saved successfully.');
+    } catch (err) {
+      setProfileError(err.message);
+    } finally {
+      setSavingProfile(false);
+    }
+  }
+
+  async function submitEmailChangeRequest(event) {
+    event.preventDefault();
+    setEmailMsg('');
+    setEmailError('');
+    setSavingEmail(true);
+    try {
+      const data = await api('/api/profile/request-email-change', {
+        method: 'POST',
+        body: JSON.stringify({
+          new_email: emailChangeForm.new_email.trim(),
+          current_password: emailChangeForm.current_password,
+        }),
+      });
+      setEmailMsg(data.message);
+      setEmailChangeForm((cur) => ({ ...cur, current_password: '' }));
+      await loadProfileData();
+    } catch (err) {
+      setEmailError(err.message);
+    } finally {
+      setSavingEmail(false);
+    }
+  }
+
+  async function submitVerifyEmailToken(event) {
+    event.preventDefault();
+    setEmailMsg('');
+    setEmailError('');
+    setSavingEmail(true);
+    try {
+      const data = await api('/api/profile/verify-email-change', {
+        method: 'POST',
+        body: JSON.stringify({ token: emailChangeForm.token.trim() }),
+      });
+      setEmailMsg(data.message);
+      setEmailChangeForm({ new_email: '', current_password: '', token: '' });
+      if (window.location.search) window.history.replaceState({}, '', '/');
+      await loadProfileData();
+    } catch (err) {
+      setEmailError(err.message);
+    } finally {
+      setSavingEmail(false);
+    }
+  }
+
+  async function submitChangePassword(event) {
+    event.preventDefault();
+    setPwMsg('');
+    setPwError('');
+    if (pwForm.new_password !== pwForm.confirm_password) {
+      setPwError('New passwords do not match.');
+      return;
+    }
+    setSavingPw(true);
+    try {
+      const data = await api('/api/change-password', {
+        method: 'POST',
+        body: JSON.stringify(pwForm),
+      });
+      setPwMsg(data.message || 'Password updated.');
+      setPwForm({ current_password: '', new_password: '', confirm_password: '' });
+    } catch (err) {
+      setPwError(err.message);
+    } finally {
+      setSavingPw(false);
+    }
+  }
+
+  async function saveRecoveryQuestions(event) {
+    event.preventDefault();
+    setRecoveryMsg('');
+    setRecoveryError('');
+    setSavingRecovery(true);
+    try {
+      const data = await api('/api/profile/recovery-questions', {
+        method: 'PUT',
+        body: JSON.stringify({
+          current_password: recoveryPassword,
+          questions: recoverySlots,
+        }),
+      });
+      setRecoveryMsg(data.message || 'Recovery questions saved.');
+      setRecoveryPassword('');
+      setRecoverySlots((slots) => slots.map((s) => ({ ...s, answer: '' })));
+      await loadProfileData();
+    } catch (err) {
+      setRecoveryError(err.message);
+    } finally {
+      setSavingRecovery(false);
+    }
+  }
+
+  async function testVerifyRecovery(event) {
+    event.preventDefault();
+    setVerifyMsg('');
+    setVerifyError('');
+    setVerifyingRecovery(true);
+    try {
+      const data = await api('/api/recovery-questions/verify', {
+        method: 'POST',
+        body: JSON.stringify({ answers: verifyAnswers }),
+      });
+      setVerifyMsg(data.message || 'Recovery answers verified.');
+      setVerifyAnswers({});
+    } catch (err) {
+      setVerifyError(err.message);
+    } finally {
+      setVerifyingRecovery(false);
+    }
+  }
+
+  const displayName = profile.full_name || profile.name || 'Member';
+  const initials = displayName.split(/\s+/).map((w) => w[0]).slice(0, 2).join('').toUpperCase() || 'U';
+
   return (
-    <section className="profile-grid">
-      <div className="panel">
-        <span className="eyebrow"><UserRound size={16} /> Profile</span>
-        <h2>{user.name}</h2>
-        <div className="profile-list">
-          <div><span>Email</span><strong>{user.email}</strong></div>
-          <div><span>Role</span><strong>{user.role === 'admin' ? 'Bank Officer' : 'Customer'}</strong></div>
+    <section className="dashboard">
+      <div className="section-head">
+        <div>
+          <span className="eyebrow"><UserRound size={16} /> Account &amp; security</span>
+          <h2>Member Profile</h2>
         </div>
-        <button className="secondary-btn" onClick={onLogout}><LogOut size={18} /> Logout</button>
+        <button type="button" className="secondary-btn" onClick={onLogout}><LogOut size={17} /> Sign Out</button>
       </div>
-      <div className="panel">
-        <h3>Access permissions</h3>
-        <ul className="clean-list">
-          {user.role === 'admin' ? (
-            <>
-              <li><ShieldCheck size={16} /> Monitor all loan applications.</li>
-              <li><Table2 size={16} /> Review high-risk and suspicious entries.</li>
-              <li><BarChart3 size={16} /> Analyze approval trends and rejection factors.</li>
-            </>
-          ) : (
-            <>
-              <li><PieChart size={16} /> Apply for AI loan decisions.</li>
-              <li><Clock3 size={16} /> View previous applications and status history.</li>
-              <li><Bot size={16} /> Ask the chatbot for rejection reasons and improvement tips.</li>
-            </>
-          )}
-        </ul>
+
+      <div className="profile-sections">
+        {/* Personal & Banking Information */}
+        <form className="panel" onSubmit={saveProfile}>
+          <div className="profile-header-card">
+            <div className="avatar-badge">
+              {form.profile_picture ? (
+                <img src={form.profile_picture} alt={displayName} />
+              ) : (
+                <span>{initials}</span>
+              )}
+            </div>
+            <div>
+              <h3>{displayName}</h3>
+              <p className="muted">{profile.email}</p>
+              <div className="profile-badges">
+                <span className={`status ${profile.role === 'admin' ? 'approved' : 'manual-approval'}`}>
+                  {profile.role === 'admin' ? 'Bank Officer (ADMIN)' : 'Member (USER)'}
+                </span>
+                {profile.created_at && (
+                  <span className="muted">Joined {new Date(profile.created_at).toLocaleDateString()}</span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <h3 className="panel-heading"><UserRound size={17} /> Personal Information</h3>
+          <div className="form-two-col">
+            <div>
+              <label htmlFor="prof-name">Full Name</label>
+              <input
+                id="prof-name"
+                type="text"
+                value={form.full_name}
+                onChange={(e) => setForm((f) => ({ ...f, full_name: e.target.value }))}
+                required
+              />
+            </div>
+            <div>
+              <label htmlFor="prof-age">Age</label>
+              <input
+                id="prof-age"
+                type="number"
+                min="18"
+                max="100"
+                value={form.age}
+                onChange={(e) => setForm((f) => ({ ...f, age: e.target.value }))}
+                placeholder="18–100"
+              />
+            </div>
+            <div>
+              <label htmlFor="prof-dob">Date of Birth</label>
+              <input
+                id="prof-dob"
+                type="date"
+                value={form.date_of_birth}
+                onChange={(e) => setForm((f) => ({ ...f, date_of_birth: e.target.value }))}
+              />
+            </div>
+            <div>
+              <label htmlFor="prof-pic">Profile Picture URL (optional)</label>
+              <input
+                id="prof-pic"
+                type="text"
+                value={form.profile_picture}
+                onChange={(e) => setForm((f) => ({ ...f, profile_picture: e.target.value }))}
+                placeholder="https://... or upload below"
+              />
+            </div>
+          </div>
+
+          <div className="avatar-upload-row">
+            <label className="table-action-btn upload-label">
+              <Camera size={15} /> Upload Photo
+              <input type="file" accept="image/png,image/jpeg,image/webp" onChange={handleAvatarFile} hidden />
+            </label>
+            {form.profile_picture && (
+              <button type="button" className="table-action-btn" onClick={() => setForm((f) => ({ ...f, profile_picture: '' }))}>
+                Remove Photo
+              </button>
+            )}
+          </div>
+
+          <div className="email-display-row">
+            <div>
+              <span className="muted">Registered Email Address</span>
+              <strong>{profile.email}</strong>
+              {profile.pending_email && <small className="muted">Pending verification: {profile.pending_email}</small>}
+            </div>
+            <button type="button" className="table-action-btn" onClick={() => setShowEmailChange((v) => !v)}>
+              <Mail size={14} /> {showEmailChange ? 'Hide Email Change' : 'Change Email'}
+            </button>
+          </div>
+
+          <hr className="section-divider" />
+
+          <h3 className="panel-heading"><Building2 size={17} /> Banking Information</h3>
+          <p className="muted security-note">Store only your bank name and account holder name. Never enter banking passwords, PINs, CVVs, or card numbers.</p>
+          <div className="form-two-col">
+            <div>
+              <label htmlFor="prof-bank">Bank Name</label>
+              <input
+                id="prof-bank"
+                type="text"
+                value={form.bank_name}
+                onChange={(e) => setForm((f) => ({ ...f, bank_name: e.target.value }))}
+                placeholder="e.g., State Bank of India, HDFC Bank"
+              />
+            </div>
+            <div>
+              <label htmlFor="prof-holder">Account Holder Name (optional)</label>
+              <input
+                id="prof-holder"
+                type="text"
+                value={form.account_holder_name}
+                onChange={(e) => setForm((f) => ({ ...f, account_holder_name: e.target.value }))}
+                placeholder="Name on bank account"
+              />
+            </div>
+          </div>
+
+          {profileError && <div className="error"><XCircle size={16} /> {profileError}</div>}
+          {profileMsg && <div className="success-banner"><CheckCircle2 size={16} /> <span>{profileMsg}</span></div>}
+
+          <div className="profile-save-row">
+            <button type="submit" className="primary-btn" disabled={savingProfile}>
+              {savingProfile ? <span className="spinner" /> : 'Save Changes'}
+            </button>
+          </div>
+        </form>
+
+        {/* Verified Email Change Panel */}
+        {showEmailChange && (
+          <div className="panel">
+            <h3 className="panel-heading"><Mail size={17} /> Verified Email Change</h3>
+            <div className="analytics-grid">
+              <form onSubmit={submitEmailChangeRequest}>
+                <label htmlFor="new-email">New Email Address</label>
+                <input
+                  id="new-email"
+                  type="email"
+                  value={emailChangeForm.new_email}
+                  onChange={(e) => setEmailChangeForm((f) => ({ ...f, new_email: e.target.value }))}
+                  placeholder="new.email@example.com"
+                  required
+                />
+                <label htmlFor="email-cur-pw">Current Password</label>
+                <PasswordInput
+                  id="email-cur-pw"
+                  value={emailChangeForm.current_password}
+                  onChange={(e) => setEmailChangeForm((f) => ({ ...f, current_password: e.target.value }))}
+                  placeholder="Confirm current password"
+                />
+                <div className="profile-save-row">
+                  <button type="submit" className="secondary-btn" disabled={savingEmail}>Request Verification</button>
+                </div>
+              </form>
+              <form onSubmit={submitVerifyEmailToken}>
+                <label htmlFor="email-token">Verification Token</label>
+                <input
+                  id="email-token"
+                  type="text"
+                  value={emailChangeForm.token}
+                  onChange={(e) => setEmailChangeForm((f) => ({ ...f, token: e.target.value }))}
+                  placeholder="Paste verification token"
+                  required
+                />
+                <div className="profile-save-row">
+                  <button type="submit" className="primary-btn" disabled={savingEmail}>Verify &amp; Update Email</button>
+                </div>
+              </form>
+            </div>
+            {emailError && <div className="error"><XCircle size={16} /> {emailError}</div>}
+            {emailMsg && <div className="notice-banner"><span>{emailMsg}</span></div>}
+          </div>
+        )}
+
+        {/* Account Security & Permissions */}
+        <div className="analytics-grid">
+          <form className="panel" onSubmit={submitChangePassword}>
+            <h3 className="panel-heading"><KeyRound size={17} /> Account Security</h3>
+            <label htmlFor="cur-pw">Current Password</label>
+            <PasswordInput
+              id="cur-pw"
+              value={pwForm.current_password}
+              onChange={(e) => setPwForm((f) => ({ ...f, current_password: e.target.value }))}
+              placeholder="Enter current password"
+            />
+            <label htmlFor="new-pw">New Password</label>
+            <PasswordInput
+              id="new-pw"
+              value={pwForm.new_password}
+              onChange={(e) => setPwForm((f) => ({ ...f, new_password: e.target.value }))}
+              placeholder="Min 8 chars, upper, lower, number, symbol"
+              autoComplete="new-password"
+            />
+            <label htmlFor="conf-pw">Confirm New Password</label>
+            <PasswordInput
+              id="conf-pw"
+              value={pwForm.confirm_password}
+              onChange={(e) => setPwForm((f) => ({ ...f, confirm_password: e.target.value }))}
+              placeholder="Re-enter new password"
+              autoComplete="new-password"
+            />
+            {pwError && <div className="error"><XCircle size={16} /> {pwError}</div>}
+            {pwMsg && <div className="success-banner"><CheckCircle2 size={16} /> <span>{pwMsg}</span></div>}
+            <div className="security-actions-row">
+              <button type="submit" className="primary-btn" disabled={savingPw}>
+                {savingPw ? <span className="spinner" /> : 'Change Password'}
+              </button>
+              <button type="button" className="ghost-btn" onClick={onForgotPassword}>Forgot Password</button>
+              <button type="button" className="ghost-btn" onClick={onResetPassword}>Reset Token</button>
+            </div>
+          </form>
+
+          <div className="panel">
+            <h3 className="panel-heading"><ShieldCheck size={17} /> Role &amp; Access Permissions</h3>
+            <div className="profile-list">
+              <div><span>Account Role</span><strong>{profile.role === 'admin' ? 'Bank Officer (ADMIN)' : 'Member (USER)'}</strong></div>
+              <div><span>Session Protection</span><strong>Database-backed HTTP-only cookie + CSRF</strong></div>
+            </div>
+            <ul className="clean-list">
+              {profile.role === 'admin' ? (
+                <>
+                  <li><ShieldCheck size={16} /> Monitor and review all member loan applications.</li>
+                  <li><Table2 size={16} /> Manage registered member accounts and high-risk alerts.</li>
+                  <li><BarChart3 size={16} /> Analyze approval trends and ML model insights.</li>
+                </>
+              ) : (
+                <>
+                  <li><PieChart size={16} /> Submit loan applications and live what-if simulations.</li>
+                  <li><Clock3 size={16} /> Manage your own application history (view, edit, archive).</li>
+                  <li><Bot size={16} /> Use the AI Loan Assistant for personalized guidance.</li>
+                </>
+              )}
+            </ul>
+          </div>
+        </div>
+
+        {/* Optional Account Recovery Questions */}
+        {profile.role === 'user' && (
+          <div className="panel">
+            <div className="panel-title-row">
+              <h3 className="panel-heading"><HelpCircle size={17} /> Optional Account Recovery Questions</h3>
+              <span className={`status ${configuredQuestions.length >= 3 ? 'approved' : 'manual-approval'}`}>
+                {configuredQuestions.length >= 3 ? `${configuredQuestions.length} Configured` : 'Not Configured'}
+              </span>
+            </div>
+            <p className="muted security-note">
+              Configure at least 3 recovery questions as a secondary security check. Saved answers are salted &amp; hashed and are never displayed again. Email reset remains the primary recovery method.
+            </p>
+
+            <div className="analytics-grid">
+              <form onSubmit={saveRecoveryQuestions}>
+                {recoverySlots.map((slot, idx) => (
+                  <div className="recovery-slot" key={`slot-${idx}`}>
+                    <label>Question {idx + 1}</label>
+                    <select
+                      value={slot.question_key}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setRecoverySlots((items) => items.map((it, i) => (i === idx ? { ...it, question_key: val } : it)));
+                      }}
+                    >
+                      {catalog.map((q) => (
+                        <option key={q.key} value={q.key}>{q.text}</option>
+                      ))}
+                    </select>
+                    <input
+                      type="password"
+                      value={slot.answer}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setRecoverySlots((items) => items.map((it, i) => (i === idx ? { ...it, answer: val } : it)));
+                      }}
+                      placeholder={configuredQuestions.length >= 3 ? 'Enter new answer to update' : 'Enter answer (stored hashed)'}
+                      required
+                    />
+                  </div>
+                ))}
+
+                {recoverySlots.length < catalog.length && (
+                  <button
+                    type="button"
+                    className="table-action-btn"
+                    onClick={() => {
+                      const used = new Set(recoverySlots.map((s) => s.question_key));
+                      const nextQ = catalog.find((q) => !used.has(q.key));
+                      if (nextQ) setRecoverySlots((items) => [...items, { question_key: nextQ.key, answer: '' }]);
+                    }}
+                  >
+                    + Add Question
+                  </button>
+                )}
+
+                <label htmlFor="rec-cur-pw">Confirm Current Password</label>
+                <PasswordInput
+                  id="rec-cur-pw"
+                  value={recoveryPassword}
+                  onChange={(e) => setRecoveryPassword(e.target.value)}
+                  placeholder="Required to save recovery questions"
+                />
+
+                {recoveryError && <div className="error"><XCircle size={16} /> {recoveryError}</div>}
+                {recoveryMsg && <div className="success-banner"><CheckCircle2 size={16} /> <span>{recoveryMsg}</span></div>}
+
+                <div className="profile-save-row">
+                  <button type="submit" className="primary-btn" disabled={savingRecovery}>
+                    {savingRecovery ? <span className="spinner" /> : 'Save Recovery Questions'}
+                  </button>
+                </div>
+              </form>
+
+              <div>
+                <h4>Verify Saved Recovery Answers</h4>
+                <p className="muted security-note">Test your configured answers (protected by attempt limits and temporary lockout).</p>
+                {configuredQuestions.length < 3 ? (
+                  <p className="muted">Save at least 3 recovery questions first to enable verification.</p>
+                ) : (
+                  <form onSubmit={testVerifyRecovery}>
+                    {configuredQuestions.map((q) => (
+                      <div key={q.question_key}>
+                        <label>{q.question_text}</label>
+                        <input
+                          type="password"
+                          value={verifyAnswers[q.question_key] || ''}
+                          onChange={(e) => setVerifyAnswers((a) => ({ ...a, [q.question_key]: e.target.value }))}
+                          placeholder="Enter your saved answer"
+                          required
+                        />
+                      </div>
+                    ))}
+                    {verifyError && <div className="error"><XCircle size={16} /> {verifyError}</div>}
+                    {verifyMsg && <div className="success-banner"><CheckCircle2 size={16} /> <span>{verifyMsg}</span></div>}
+                    <div className="profile-save-row">
+                      <button type="submit" className="secondary-btn" disabled={verifyingRecovery}>
+                        {verifyingRecovery ? <span className="spinner dark" /> : 'Verify Answers'}
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </section>
   );
@@ -1911,13 +2836,14 @@ function Admin({ currentUser }) {
           </div>
         )}
         <div className="admin-table">
-          <div className="admin-row users-row header"><span>ID</span><span>Name</span><span>Email</span><span>Role</span><span>Loans</span><span>Actions</span></div>
+          <div className="admin-row users-row header"><span>ID</span><span>Name</span><span>Email</span><span>Role</span><span>Bank / Age</span><span>Loans</span><span>Actions</span></div>
           {users.map((u) => (
             <div className="admin-row users-row" key={u.id}>
               <span data-label="ID">#{u.id}</span>
-              <span data-label="Name">{u.name}</span>
+              <span data-label="Name">{u.full_name || u.name}</span>
               <span data-label="Email" className="cell-email">{u.email}</span>
               <span data-label="Role"><span className={`status ${u.role === 'admin' ? 'approved' : 'manual-approval'}`}>{u.role}</span></span>
+              <span data-label="Bank / Age">{u.bank_name || '—'}{u.age ? ` · ${u.age}y` : ''}</span>
               <span data-label="Loans">{u.active_loans_count} active / {u.total_loans_count} total</span>
               <span data-label="Actions" className="row-actions">
                 {currentUser?.id === u.id ? (

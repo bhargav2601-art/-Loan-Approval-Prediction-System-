@@ -1,18 +1,25 @@
+import hashlib
 import hmac
 import json
 import logging
 import math
 import os
 import pickle
+import re
 import secrets
+import smtplib
+import threading
+import time
+from email.message import EmailMessage
 from pathlib import Path
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
+import bcrypt
 import numpy as np
 import pandas as pd
 from flask import Flask, g, jsonify, request, send_from_directory, session, url_for
 from werkzeug.exceptions import HTTPException
-from werkzeug.security import check_password_hash, generate_password_hash
+from werkzeug.security import check_password_hash
 
 from db import check_connection, db, init_schema, pg_errors, reconfigure_database
 from logging_config import configure_logging, register_request_logging
@@ -94,12 +101,22 @@ def allow_dev_otp(env=None, is_production=None):
     return str(source.get("ALLOW_DEV_OTP", "true")).strip().lower() == "true"
 
 
+def resolve_session_lifetime_hours(env=None):
+    source = os.environ if env is None else env
+    try:
+        hours = int(str(source.get("SESSION_LIFETIME_HOURS") or "8").strip())
+    except ValueError:
+        hours = 8
+    return max(1, min(168, hours))
+
+
 app = Flask(__name__, static_folder=None)
 app.secret_key = resolve_app_secret()
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE=os.getenv("SESSION_COOKIE_SAMESITE", "Lax"),
     SESSION_COOKIE_SECURE=IS_PRODUCTION or os.getenv("SESSION_COOKIE_SECURE", "false").strip().lower() == "true",
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=resolve_session_lifetime_hours()),
 )
 configure_logging(app, is_production=IS_PRODUCTION)
 register_request_logging(app)
@@ -178,8 +195,8 @@ def init_db():
                 if IS_PRODUCTION and len(admin_password) < 12:
                     raise RuntimeError("Bootstrap ADMIN_PASSWORD must be at least 12 characters in production.")
                 conn.execute(
-                    "INSERT INTO users(email, password_hash, name, role) VALUES(%s,%s,%s,%s)",
-                    (admin_email, generate_password_hash(admin_password), "Bank Officer", "admin"),
+                    "INSERT INTO users(email, password_hash, name, full_name, role) VALUES(%s,%s,%s,%s,%s)",
+                    (admin_email, hash_password(admin_password), "Bank Officer", "Bank Officer", "admin"),
                 )
 
         if not IS_PRODUCTION and os.getenv("SEED_DEMO_USERS", "false").strip().lower() == "true":
@@ -189,8 +206,8 @@ def init_db():
                 existing_customer = conn.execute("SELECT id FROM users WHERE lower(email)=lower(%s)", (demo_email,)).fetchone()
                 if not existing_customer:
                     conn.execute(
-                        "INSERT INTO users(email, password_hash, name, role, phone) VALUES(%s,%s,%s,%s,%s)",
-                        (demo_email, generate_password_hash(demo_password), "Demo Customer", "user", "9876543210"),
+                        "INSERT INTO users(email, password_hash, name, full_name, role, phone) VALUES(%s,%s,%s,%s,%s,%s)",
+                        (demo_email, hash_password(demo_password), "Demo Customer", "Demo Customer", "user", "9876543210"),
                     )
 
 
@@ -202,7 +219,7 @@ def cors(response):
     if origin and origin in allowed:
         response.headers["Access-Control-Allow-Origin"] = origin
         response.headers["Access-Control-Allow-Credentials"] = "true"
-        response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Request-ID"
+        response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Request-ID, X-CSRF-Token"
         response.headers["Access-Control-Allow-Methods"] = "GET,POST,PUT,PATCH,DELETE,OPTIONS"
         response.headers["Access-Control-Expose-Headers"] = "X-Request-ID"
     return response
@@ -213,6 +230,7 @@ def wants_json_error():
         "/predict",
         "/login",
         "/register",
+        "/logout",
         "/send_otp",
         "/verify_otp",
     }
@@ -263,12 +281,277 @@ def options(_):
     return ("", 204)
 
 
+EMAIL_REGEX = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
+FORBIDDEN_BANK_KEYS = {
+    "pin",
+    "atm_pin",
+    "upi_pin",
+    "cvv",
+    "cvc",
+    "card_number",
+    "debit_card",
+    "credit_card",
+    "bank_password",
+    "netbanking_password",
+    "account_pin",
+    "mpin",
+}
+RECOVERY_QUESTION_CATALOG = (
+    {"key": "favourite_colour", "text": "What is your favourite colour?"},
+    {"key": "favourite_celebrity", "text": "Who is your favourite celebrity?"},
+    {"key": "favourite_dress", "text": "What is your favourite dress or clothing style?"},
+    {"key": "favourite_person", "text": "Who is your favourite person?"},
+    {"key": "favourite_movie", "text": "What is your favourite movie?"},
+    {"key": "childhood_nickname", "text": "What is your favourite childhood nickname?"},
+)
+RECOVERY_QUESTION_MAP = {item["key"]: item["text"] for item in RECOVERY_QUESTION_CATALOG}
+
+
+def hash_password(password: str) -> str:
+    """Hash a password or recovery answer using salted bcrypt."""
+    return bcrypt.hashpw(str(password).encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+
+
+def verify_password(stored_hash: str, candidate: str) -> bool:
+    """Verify bcrypt hashes and retain backward compatibility with legacy Werkzeug hashes."""
+    if not stored_hash or candidate is None:
+        return False
+    if stored_hash.startswith(("$2a$", "$2b$", "$2y$")):
+        try:
+            return bcrypt.checkpw(str(candidate).encode("utf-8"), stored_hash.encode("utf-8"))
+        except ValueError:
+            return False
+    return check_password_hash(stored_hash, str(candidate))
+
+
+def validate_password_strength(password: str) -> str | None:
+    """Enforce strong password rules (>= 8 chars, upper, lower, digit, special char)."""
+    if not isinstance(password, str) or len(password) < 8:
+        return "Password must be at least 8 characters long."
+    if len(password) > 128:
+        return "Password must be 128 characters or fewer."
+    if not re.search(r"[A-Z]", password):
+        return "Password must contain at least one uppercase letter."
+    if not re.search(r"[a-z]", password):
+        return "Password must contain at least one lowercase letter."
+    if not re.search(r"\d", password):
+        return "Password must contain at least one number."
+    if not re.search(r"[^A-Za-z0-9]", password):
+        return "Password must contain at least one special character."
+    return None
+
+
+def hash_token(raw_token: str) -> str:
+    """Compute SHA-256 hex digest for single-use reset and verification tokens."""
+    return hashlib.sha256(str(raw_token or "").encode("utf-8")).hexdigest()
+
+
+def normalize_recovery_answer(answer: str) -> str:
+    return " ".join(str(answer or "").strip().lower().split())
+
+
+def hash_recovery_answer(answer: str) -> str:
+    return hash_password(normalize_recovery_answer(answer))
+
+
+def verify_recovery_answer(stored_hash: str, candidate: str) -> bool:
+    normalized = normalize_recovery_answer(candidate)
+    if not normalized:
+        return False
+    return verify_password(stored_hash, normalized)
+
+
+class SlidingWindowRateLimiter:
+    """Thread-safe sliding-window rate limiter for auth and recovery endpoints."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._hits: dict[tuple[str, str], list[float]] = {}
+
+    def allow(self, bucket: str, key: str, limit: int, window_seconds: int) -> tuple[bool, int]:
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        composite = (bucket, key)
+        with self._lock:
+            entries = [ts for ts in self._hits.get(composite, []) if ts > cutoff]
+            if len(entries) >= limit:
+                retry_after = max(1, int(math.ceil(entries[0] + window_seconds - now)))
+                self._hits[composite] = entries
+                return False, retry_after
+            entries.append(now)
+            self._hits[composite] = entries
+            return True, 0
+
+    def reset(self, bucket: str | None = None) -> None:
+        with self._lock:
+            if bucket is None:
+                self._hits.clear()
+            else:
+                self._hits = {k: v for k, v in self._hits.items() if k[0] != bucket}
+
+
+RATE_LIMITER = SlidingWindowRateLimiter()
+
+
+def reset_rate_limits() -> None:
+    RATE_LIMITER.reset()
+
+
+def client_ip() -> str:
+    forwarded = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    return forwarded or request.remote_addr or "unknown"
+
+
+def check_rate_limit(bucket: str, key: str, limit: int, window_seconds: int):
+    allowed, retry_after = RATE_LIMITER.allow(bucket, key, limit, window_seconds)
+    if allowed:
+        return None
+    resp = jsonify({"error": "Too many attempts. Please wait and try again later.", "retry_after_seconds": retry_after})
+    resp.status_code = 429
+    resp.headers["Retry-After"] = str(retry_after)
+    return resp
+
+
+def smtp_configured(env=None) -> bool:
+    source = os.environ if env is None else env
+    host = str(source.get("SMTP_HOST") or "").strip()
+    sender = str(source.get("SMTP_FROM") or source.get("SMTP_USER") or "").strip()
+    return bool(host and sender)
+
+
+def send_security_email(to_email: str, subject: str, body_text: str) -> bool:
+    """Send transactional security emails when SMTP is configured; never fake delivery."""
+    if not smtp_configured():
+        return False
+    host = str(os.getenv("SMTP_HOST") or "").strip()
+    port = int(str(os.getenv("SMTP_PORT") or "587").strip())
+    smtp_user = str(os.getenv("SMTP_USER") or "").strip()
+    smtp_password = str(os.getenv("SMTP_PASSWORD") or "")
+    sender = str(os.getenv("SMTP_FROM") or smtp_user).strip()
+    use_tls = str(os.getenv("SMTP_USE_TLS", "true")).strip().lower() == "true"
+
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = sender
+    msg["To"] = to_email
+    msg.set_content(body_text)
+
+    try:
+        with smtplib.SMTP(host, port, timeout=10) as server:
+            if use_tls:
+                server.starttls()
+            if smtp_user and smtp_password:
+                server.login(smtp_user, smtp_password)
+            server.send_message(msg)
+        return True
+    except Exception:
+        app.logger.warning("SMTP email delivery failed", extra={"event": "smtp_delivery_error"})
+        return False
+
+
+def app_base_url() -> str:
+    return str(os.getenv("APP_BASE_URL") or "http://127.0.0.1:5001").rstrip("/")
+
+
+def create_authenticated_session(user) -> str:
+    """Create a database-backed authenticated session and rotate CSRF token."""
+    sid = secrets.token_urlsafe(32)
+    csrf_token = secrets.token_urlsafe(32)
+    expires_at = datetime.now(timezone.utc) + app.config["PERMANENT_SESSION_LIFETIME"]
+    ua = str(request.headers.get("User-Agent") or "")[:300]
+    ip = client_ip()[:100]
+    with db() as conn:
+        conn.execute(
+            """
+            INSERT INTO auth_sessions(session_id, user_id, expires_at, user_agent, ip_address)
+            VALUES(%s, %s, %s, %s, %s)
+            """,
+            (sid, user["id"], expires_at, ua, ip),
+        )
+    session.clear()
+    session.permanent = True
+    session["user_id"] = user["id"]
+    session["sid"] = sid
+    session["sv"] = int(user.get("session_version") or 1)
+    session["csrf_token"] = csrf_token
+    return csrf_token
+
+
+def invalidate_user_sessions(conn, user_id: int, except_sid: str | None = None) -> int:
+    """Increment user session_version and revoke active DB-backed sessions."""
+    row = conn.execute(
+        "UPDATE users SET session_version = session_version + 1, updated_at = CURRENT_TIMESTAMP WHERE id = %s RETURNING session_version",
+        (user_id,),
+    ).fetchone()
+    if except_sid:
+        conn.execute(
+            "UPDATE auth_sessions SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = %s AND session_id != %s AND revoked_at IS NULL",
+            (user_id, except_sid),
+        )
+    else:
+        conn.execute(
+            "UPDATE auth_sessions SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = %s AND revoked_at IS NULL",
+            (user_id,),
+        )
+    return int(row["session_version"]) if row else 1
+
+
+_CSRF_EXEMPT_PATHS = {
+    "/api/login",
+    "/login",
+    "/api/register",
+    "/register",
+    "/api/forgot-password",
+    "/api/reset-password",
+    "/api/recovery-questions/challenge",
+    "/api/recovery-questions/verify",
+    "/api/send_otp",
+    "/send_otp",
+    "/api/verify_otp",
+    "/verify_otp",
+}
+
+
+@app.before_request
+def enforce_csrf_for_authenticated_mutations():
+    if request.method not in {"POST", "PUT", "PATCH", "DELETE"}:
+        return None
+    if request.path in _CSRF_EXEMPT_PATHS:
+        return None
+    if not session.get("user_id"):
+        return None
+    expected = session.get("csrf_token")
+    provided = request.headers.get("X-CSRF-Token")
+    if not expected or not provided or not hmac.compare_digest(str(expected), str(provided)):
+        return jsonify({"error": "Invalid or missing CSRF token."}), 403
+    return None
+
+
 def current_user():
     user_id = session.get("user_id")
-    if not user_id:
+    sid = session.get("sid")
+    sv = session.get("sv")
+    if not user_id or not sid:
         return None
+    now = datetime.now(timezone.utc)
     with db() as conn:
-        return conn.execute("SELECT * FROM users WHERE id=%s", (user_id,)).fetchone()
+        user = conn.execute(
+            """
+            SELECT u.*
+            FROM users u
+            JOIN auth_sessions s ON s.user_id = u.id
+            WHERE u.id = %s
+              AND s.session_id = %s
+              AND s.revoked_at IS NULL
+              AND s.expires_at > %s
+              AND u.session_version = %s
+            """,
+            (user_id, sid, now, int(sv or 1)),
+        ).fetchone()
+    if not user:
+        session.clear()
+        return None
+    return user
 
 
 def require_user():
@@ -289,12 +572,21 @@ def require_role(role):
 
 def user_to_dict(user):
     email = user["email"] or ""
+    full_name = (user.get("full_name") or user.get("name") or (email.split("@")[0] if email else "Customer")).strip()
     return {
         "id": user["id"],
-        "name": user["name"] or (email.split("@")[0] if email else "Customer"),
+        "name": full_name,
+        "full_name": full_name,
         "email": email,
         "phone": user["phone"] if "phone" in user.keys() else "",
         "role": user["role"] or "user",
+        "age": user.get("age"),
+        "date_of_birth": user["date_of_birth"].isoformat() if hasattr(user.get("date_of_birth"), "isoformat") else user.get("date_of_birth"),
+        "bank_name": user.get("bank_name") or "",
+        "account_holder_name": user.get("account_holder_name") or "",
+        "profile_picture": user.get("profile_picture") or "",
+        "created_at": _serialize_timestamp(user.get("created_at")),
+        "updated_at": _serialize_timestamp(user.get("updated_at")),
     }
 
 
@@ -303,7 +595,7 @@ def normalize_email(email):
 
 
 def valid_email(email):
-    return "@" in email and "." in email.rsplit("@", 1)[-1]
+    return bool(email and len(email) <= 254 and EMAIL_REGEX.match(email))
 
 
 def normalize_phone(phone):
@@ -1185,60 +1477,106 @@ def fraud_flags(features):
 @app.post("/api/register")
 @app.post("/register")
 def register():
-    payload = request.get_json(force=True)
-    name = str(payload.get("name") or "").strip()
+    limited = check_rate_limit("register_ip", client_ip(), limit=15, window_seconds=900)
+    if limited:
+        return limited
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "Invalid request payload."}), 400
+
+    if "role" in payload and payload.get("role") not in (None, "", "user"):
+        return jsonify({"error": "Public registration cannot assign roles."}), 403
+
+    full_name = str(payload.get("full_name") or payload.get("name") or "").strip()
     email = normalize_email(payload.get("email"))
     password = str(payload.get("password") or "")
+    confirm_password = payload.get("confirm_password")
 
-    if not name:
-        return jsonify({"error": "Enter your full name."}), 400
+    if not full_name or len(full_name) < 2 or len(full_name) > 100:
+        return jsonify({"error": "Enter your full name (2–100 characters)."}), 400
     if not valid_email(email):
         return jsonify({"error": "Enter a valid email address."}), 400
-    if len(password) < 6:
-        return jsonify({"error": "Password must be at least 6 characters."}), 400
+    if confirm_password is None or str(confirm_password) == "":
+        return jsonify({"error": "Please confirm your password."}), 400
+    if password != str(confirm_password):
+        return jsonify({"error": "Passwords do not match."}), 400
+    strength_error = validate_password_strength(password)
+    if strength_error:
+        return jsonify({"error": strength_error}), 400
 
+    password_hash = hash_password(password)
     try:
         with db() as conn:
             existing = conn.execute("SELECT id FROM users WHERE lower(email)=lower(%s)", (email,)).fetchone()
             if existing:
                 return jsonify({"error": "An account already exists for this email."}), 409
             user = conn.execute(
-                "INSERT INTO users(email, password_hash, name, role) VALUES(%s,%s,%s,%s) RETURNING *",
-                (email, generate_password_hash(password), name, "user"),
+                """
+                INSERT INTO users(email, password_hash, name, full_name, role)
+                VALUES(%s, %s, %s, %s, 'user')
+                RETURNING *
+                """,
+                (email, password_hash, full_name, full_name),
             ).fetchone()
     except pg_errors.UniqueViolation:
         return jsonify({"error": "An account already exists for this email."}), 409
 
-    session.clear()
-    session["user_id"] = user["id"]
-    return jsonify({"user": user_to_dict(user)})
+    return (
+        jsonify(
+            {
+                "message": "Account created successfully. Please sign in.",
+                "user": user_to_dict(user),
+            }
+        ),
+        201,
+    )
 
 
 @app.post("/api/login")
 @app.post("/login")
 def login():
-    payload = request.get_json(force=True)
+    limited_ip = check_rate_limit("login_ip", client_ip(), limit=20, window_seconds=900)
+    if limited_ip:
+        return limited_ip
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "Invalid request payload."}), 400
+
     email = normalize_email(payload.get("email"))
     password = str(payload.get("password") or "")
-    role = str(payload.get("role") or "user").lower()
-    if role not in {"user", "admin"}:
-        return jsonify({"error": "Invalid login role."}), 400
+    if not email or not password:
+        return jsonify({"error": "Email and password are required."}), 400
+
+    limited_email = check_rate_limit("login_email", email, limit=10, window_seconds=900)
+    if limited_email:
+        return limited_email
 
     with db() as conn:
         user = conn.execute("SELECT * FROM users WHERE lower(email)=lower(%s)", (email,)).fetchone()
 
-    if not user or not user["password_hash"] or not check_password_hash(user["password_hash"], password):
+    if not user or not user["password_hash"] or not verify_password(user["password_hash"], password):
         return jsonify({"error": "Invalid email or password."}), 401
-    if user["role"] != role:
-        return jsonify({"error": f"This account is not registered as {role}."}), 403
-    session.clear()
-    session["user_id"] = user["id"]
-    return jsonify({"user": user_to_dict(user)})
+
+    csrf_token = create_authenticated_session(user)
+    user_payload = user_to_dict(user)
+    return jsonify(
+        {
+            "user": user_payload,
+            "csrf_token": csrf_token,
+            "redirect_to": "/admin" if user_payload["role"] == "admin" else "/dashboard",
+        }
+    )
 
 
 @app.post("/api/send_otp")
 @app.post("/send_otp")
 def send_otp():
+    limited = check_rate_limit("send_otp_ip", client_ip(), limit=15, window_seconds=900)
+    if limited:
+        return limited
+
     payload = request.get_json(force=True)
     phone = normalize_phone(payload.get("phone"))
     if len(phone) < 10:
@@ -1266,6 +1604,10 @@ def send_otp():
 @app.post("/api/verify_otp")
 @app.post("/verify_otp")
 def verify_otp():
+    limited = check_rate_limit("verify_otp_ip", client_ip(), limit=20, window_seconds=900)
+    if limited:
+        return limited
+
     payload = request.get_json(force=True)
     phone = normalize_phone(payload.get("phone"))
     otp = str(payload.get("otp") or "").strip()
@@ -1293,18 +1635,26 @@ def verify_otp():
         ).fetchone()
         if not user:
             email = f"{phone}@otp.smartloan.local"
+            label = f"Customer {phone[-4:]}"
             user = conn.execute(
-                "INSERT INTO users(email, password_hash, name, role, phone) VALUES(%s,%s,%s,%s,%s) RETURNING *",
-                (email, "", f"Customer {phone[-4:]}", "user", phone),
+                "INSERT INTO users(email, password_hash, name, full_name, role, phone) VALUES(%s,%s,%s,%s,%s,%s) RETURNING *",
+                (email, "", label, label, "user", phone),
             ).fetchone()
 
-    session.clear()
-    session["user_id"] = user["id"]
-    return jsonify({"user": user_to_dict(user)})
+    csrf_token = create_authenticated_session(user)
+    return jsonify({"user": user_to_dict(user), "csrf_token": csrf_token})
 
 
 @app.post("/api/logout")
+@app.post("/logout")
 def logout():
+    sid = session.get("sid")
+    if sid:
+        with db() as conn:
+            conn.execute(
+                "UPDATE auth_sessions SET revoked_at = CURRENT_TIMESTAMP WHERE session_id = %s AND revoked_at IS NULL",
+                (sid,),
+            )
     session.clear()
     return jsonify({"message": "Logged out"})
 
@@ -1313,8 +1663,560 @@ def logout():
 def me():
     user = current_user()
     if not user:
-        return jsonify({"user": None})
-    return jsonify({"user": user_to_dict(user)})
+        return jsonify({"user": None, "csrf_token": None})
+    return jsonify({"user": user_to_dict(user), "csrf_token": session.get("csrf_token")})
+
+
+@app.get("/api/csrf")
+def get_csrf():
+    user = current_user()
+    if not user:
+        return jsonify({"csrf_token": None}), 401
+    return jsonify({"csrf_token": session.get("csrf_token")})
+
+
+def _validate_profile_picture(value: str | None) -> str:
+    if not value:
+        return ""
+    pic = str(value).strip()
+    if len(pic) > 350_000:
+        raise ValueError("Profile picture payload is too large (max ~250KB).")
+    if pic.startswith(("https://", "/static/")):
+        return pic
+    if re.match(r"^data:image/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$", pic, re.IGNORECASE):
+        return pic
+    raise ValueError("Profile picture must be an HTTPS URL, /static/ path, or PNG/JPEG/WEBP data URI.")
+
+
+def _profile_payload(conn, user_row) -> dict:
+    payload = user_to_dict(user_row)
+    rec_count = conn.execute(
+        "SELECT COUNT(*) AS count FROM user_recovery_questions WHERE user_id = %s",
+        (user_row["id"],),
+    ).fetchone()["count"]
+    pending = conn.execute(
+        """
+        SELECT new_email, expires_at
+        FROM email_change_requests
+        WHERE user_id = %s AND verified_at IS NULL AND expires_at > CURRENT_TIMESTAMP
+        ORDER BY created_at DESC
+        LIMIT 1
+        """,
+        (user_row["id"],),
+    ).fetchone()
+    payload["recovery_questions_count"] = int(rec_count or 0)
+    payload["has_recovery_questions"] = payload["recovery_questions_count"] >= 3
+    payload["pending_email"] = pending["new_email"] if pending else None
+    payload["email_delivery_configured"] = smtp_configured()
+    return payload
+
+
+@app.get("/api/profile")
+def get_profile():
+    user, error = require_user()
+    if error:
+        return error
+    with db() as conn:
+        return jsonify({"profile": _profile_payload(conn, user)})
+
+
+@app.route("/api/profile", methods=["PUT", "PATCH"])
+def update_profile():
+    user, error = require_user()
+    if error:
+        return error
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or not payload:
+        return jsonify({"error": "Request body must be a non-empty JSON object."}), 400
+
+    if any(k in payload for k in ("role", "permissions", "is_admin", "session_version", "password_hash")):
+        return jsonify({"error": "Role and security permissions cannot be modified."}), 403
+
+    lowered_keys = {str(k).strip().lower() for k in payload.keys()}
+    if lowered_keys & FORBIDDEN_BANK_KEYS:
+        return jsonify({"error": "Do not submit bank passwords, PINs, CVVs, or card credentials."}), 400
+
+    if "email" in payload and normalize_email(payload.get("email")) != normalize_email(user["email"]):
+        return jsonify({"error": "Use the verified email change workflow to update your email address."}), 400
+
+    full_name = str(
+        payload.get("full_name") if "full_name" in payload else payload.get("name", user.get("full_name") or user.get("name") or "")
+    ).strip()
+    if not full_name or len(full_name) < 2 or len(full_name) > 100:
+        return jsonify({"error": "Full name must be between 2 and 100 characters."}), 400
+
+    age_val = user.get("age")
+    if "age" in payload:
+        raw_age = payload.get("age")
+        if raw_age in (None, ""):
+            age_val = None
+        else:
+            try:
+                age_val = _parse_exact_int(raw_age, "age")
+            except ValueError as exc:
+                return jsonify({"error": str(exc)}), 400
+            if not 18 <= age_val <= 100:
+                return jsonify({"error": "Age must be between 18 and 100."}), 400
+
+    dob_val = user.get("date_of_birth")
+    if "date_of_birth" in payload:
+        raw_dob = str(payload.get("date_of_birth") or "").strip()
+        if not raw_dob:
+            dob_val = None
+        else:
+            try:
+                parsed_dob = date.fromisoformat(raw_dob)
+            except ValueError:
+                return jsonify({"error": "Date of birth must use YYYY-MM-DD format."}), 400
+            today = datetime.now(timezone.utc).date()
+            if parsed_dob >= today:
+                return jsonify({"error": "Date of birth must be in the past."}), 400
+            computed_age = today.year - parsed_dob.year - ((today.month, today.day) < (parsed_dob.month, parsed_dob.day))
+            if not 18 <= computed_age <= 100:
+                return jsonify({"error": "Member must be between 18 and 100 years old."}), 400
+            dob_val = parsed_dob
+
+    bank_name = str(payload.get("bank_name", user.get("bank_name") or "") or "").strip()
+    if len(bank_name) > 100:
+        return jsonify({"error": "Bank name must be 100 characters or fewer."}), 400
+
+    account_holder_name = str(payload.get("account_holder_name", user.get("account_holder_name") or "") or "").strip()
+    if len(account_holder_name) > 100:
+        return jsonify({"error": "Account holder name must be 100 characters or fewer."}), 400
+
+    try:
+        profile_picture = (
+            _validate_profile_picture(payload.get("profile_picture"))
+            if "profile_picture" in payload
+            else (user.get("profile_picture") or "")
+        )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    with db() as conn:
+        updated = conn.execute(
+            """
+            UPDATE users
+            SET full_name = %s,
+                name = %s,
+                age = %s,
+                date_of_birth = %s,
+                bank_name = %s,
+                account_holder_name = %s,
+                profile_picture = %s,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = %s
+            RETURNING *
+            """,
+            (full_name, full_name, age_val, dob_val, bank_name, account_holder_name, profile_picture, user["id"]),
+        ).fetchone()
+        return jsonify({"message": "Profile updated successfully.", "profile": _profile_payload(conn, updated)})
+
+
+@app.post("/api/profile/request-email-change")
+def request_email_change():
+    user, error = require_user()
+    if error:
+        return error
+
+    limited = check_rate_limit("email_change_req", str(user["id"]), limit=5, window_seconds=900)
+    if limited:
+        return limited
+
+    payload = request.get_json(silent=True) or {}
+    current_password = str(payload.get("current_password") or "")
+    new_email = normalize_email(payload.get("new_email"))
+
+    if not current_password or not verify_password(user["password_hash"], current_password):
+        return jsonify({"error": "Current password is incorrect."}), 401
+    if not valid_email(new_email):
+        return jsonify({"error": "Enter a valid email address."}), 400
+    if new_email == normalize_email(user["email"]):
+        return jsonify({"error": "New email must differ from your current email."}), 400
+
+    raw_token = secrets.token_urlsafe(32)
+    token_digest = hash_token(raw_token)
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=30)
+
+    with db() as conn:
+        taken = conn.execute(
+            "SELECT id FROM users WHERE lower(email)=lower(%s) AND id != %s",
+            (new_email, user["id"]),
+        ).fetchone()
+        if taken:
+            return jsonify({"error": "This email address is already registered to another account."}), 409
+
+        conn.execute(
+            "UPDATE email_change_requests SET verified_at = CURRENT_TIMESTAMP WHERE user_id = %s AND verified_at IS NULL",
+            (user["id"],),
+        )
+        conn.execute(
+            "INSERT INTO email_change_requests(user_id, new_email, token_hash, expires_at) VALUES(%s, %s, %s, %s)",
+            (user["id"], new_email, token_digest, expires_at),
+        )
+
+    verify_link = f"{app_base_url()}/?email_verify_token={raw_token}"
+    sent = send_security_email(
+        new_email,
+        "Verify your SmartLoan AI email change",
+        f"Open the following link within 30 minutes to confirm your new email address:\n\n{verify_link}\n",
+    )
+    if not sent:
+        return jsonify(
+            {
+                "message": "Email change request created, but SMTP email delivery is not configured on this server.",
+                "email_sent": False,
+                "email_delivery_configured": False,
+                "pending_email": new_email,
+            }
+        )
+    return jsonify(
+        {
+            "message": "Verification email sent to your new email address.",
+            "email_sent": True,
+            "email_delivery_configured": True,
+            "pending_email": new_email,
+        }
+    )
+
+
+@app.post("/api/profile/verify-email-change")
+def verify_email_change():
+    user, error = require_user()
+    if error:
+        return error
+
+    payload = request.get_json(silent=True) or {}
+    raw_token = str(payload.get("token") or "").strip()
+    if not raw_token:
+        return jsonify({"error": "Verification token is required."}), 400
+
+    token_digest = hash_token(raw_token)
+    now = datetime.now(timezone.utc)
+    with db() as conn:
+        req_row = conn.execute(
+            """
+            SELECT * FROM email_change_requests
+            WHERE user_id = %s AND token_hash = %s AND verified_at IS NULL AND expires_at > %s
+            LIMIT 1
+            """,
+            (user["id"], token_digest, now),
+        ).fetchone()
+        if not req_row:
+            return jsonify({"error": "Invalid or expired email verification token."}), 400
+
+        taken = conn.execute(
+            "SELECT id FROM users WHERE lower(email)=lower(%s) AND id != %s",
+            (req_row["new_email"], user["id"]),
+        ).fetchone()
+        if taken:
+            return jsonify({"error": "This email address is already registered to another account."}), 409
+
+        conn.execute(
+            "UPDATE email_change_requests SET verified_at = CURRENT_TIMESTAMP WHERE id = %s",
+            (req_row["id"],),
+        )
+        updated = conn.execute(
+            "UPDATE users SET email = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s RETURNING *",
+            (req_row["new_email"], user["id"]),
+        ).fetchone()
+        return jsonify({"message": "Email address updated successfully.", "profile": _profile_payload(conn, updated)})
+
+
+@app.post("/api/change-password")
+def change_password():
+    user, error = require_user()
+    if error:
+        return error
+
+    payload = request.get_json(silent=True) or {}
+    current_password = str(payload.get("current_password") or "")
+    new_password = str(payload.get("new_password") or "")
+    confirm_password = str(payload.get("confirm_password") or "")
+
+    if not current_password or not verify_password(user["password_hash"], current_password):
+        return jsonify({"error": "Current password is incorrect."}), 401
+    if new_password != confirm_password:
+        return jsonify({"error": "New passwords do not match."}), 400
+    if new_password == current_password:
+        return jsonify({"error": "New password must be different from your current password."}), 400
+    strength_error = validate_password_strength(new_password)
+    if strength_error:
+        return jsonify({"error": strength_error}), 400
+
+    new_hash = hash_password(new_password)
+    with db() as conn:
+        conn.execute(
+            "UPDATE users SET password_hash = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+            (new_hash, user["id"]),
+        )
+        invalidate_user_sessions(conn, user["id"])
+        refreshed_user = conn.execute("SELECT * FROM users WHERE id = %s", (user["id"],)).fetchone()
+
+    csrf_token = create_authenticated_session(refreshed_user)
+    return jsonify(
+        {
+            "message": "Password changed successfully. Other active sessions were signed out.",
+            "csrf_token": csrf_token,
+        }
+    )
+
+
+@app.post("/api/forgot-password")
+def forgot_password():
+    limited_ip = check_rate_limit("forgot_pw_ip", client_ip(), limit=8, window_seconds=900)
+    if limited_ip:
+        return limited_ip
+
+    payload = request.get_json(silent=True) or {}
+    email = normalize_email(payload.get("email"))
+    if not valid_email(email):
+        return jsonify({"error": "Enter a valid email address."}), 400
+
+    limited_email = check_rate_limit("forgot_pw_email", email, limit=5, window_seconds=900)
+    if limited_email:
+        return limited_email
+
+    is_smtp_ready = smtp_configured()
+    raw_token = secrets.token_urlsafe(32)
+    token_digest = hash_token(raw_token)
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=30)
+
+    with db() as conn:
+        user = conn.execute("SELECT id, email FROM users WHERE lower(email)=lower(%s)", (email,)).fetchone()
+        if user:
+            conn.execute(
+                "UPDATE password_reset_tokens SET used_at = CURRENT_TIMESTAMP WHERE user_id = %s AND used_at IS NULL",
+                (user["id"],),
+            )
+            conn.execute(
+                "INSERT INTO password_reset_tokens(user_id, token_hash, expires_at) VALUES(%s, %s, %s)",
+                (user["id"], token_digest, expires_at),
+            )
+
+    if user:
+        if is_smtp_ready:
+            reset_link = f"{app_base_url()}/?reset_token={raw_token}"
+            send_security_email(
+                user["email"],
+                "SmartLoan AI Password Reset",
+                f"Use the single-use link below within 30 minutes to reset your password:\n\n{reset_link}\n\nIf you did not request this, you can safely ignore this message.",
+            )
+        else:
+            app.logger.warning(
+                "Password reset requested while SMTP email delivery is not configured.",
+                extra={"event": "password_reset_smtp_unconfigured"},
+            )
+
+    generic_msg = (
+        "If an account with that email exists, a password reset link has been sent."
+        if is_smtp_ready
+        else "If an account with that email exists, a reset request was recorded, but email delivery (SMTP) is not configured on this server."
+    )
+    return jsonify(
+        {
+            "message": generic_msg,
+            "email_delivery_configured": is_smtp_ready,
+        }
+    )
+
+
+@app.post("/api/reset-password")
+def reset_password():
+    limited = check_rate_limit("reset_pw_ip", client_ip(), limit=10, window_seconds=900)
+    if limited:
+        return limited
+
+    payload = request.get_json(silent=True) or {}
+    raw_token = str(payload.get("token") or "").strip()
+    new_password = str(payload.get("new_password") or "")
+    confirm_password = str(payload.get("confirm_password") or "")
+
+    if not raw_token:
+        return jsonify({"error": "Reset token is required."}), 400
+    if new_password != confirm_password:
+        return jsonify({"error": "Passwords do not match."}), 400
+    strength_error = validate_password_strength(new_password)
+    if strength_error:
+        return jsonify({"error": strength_error}), 400
+
+    token_digest = hash_token(raw_token)
+    now = datetime.now(timezone.utc)
+    with db() as conn:
+        token_row = conn.execute(
+            """
+            SELECT * FROM password_reset_tokens
+            WHERE token_hash = %s AND used_at IS NULL AND expires_at > %s
+            LIMIT 1
+            """,
+            (token_digest, now),
+        ).fetchone()
+        if not token_row:
+            return jsonify({"error": "Invalid or expired password reset token."}), 400
+
+        conn.execute(
+            "UPDATE password_reset_tokens SET used_at = CURRENT_TIMESTAMP WHERE id = %s",
+            (token_row["id"],),
+        )
+        conn.execute(
+            "UPDATE users SET password_hash = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+            (hash_password(new_password), token_row["user_id"]),
+        )
+        invalidate_user_sessions(conn, token_row["user_id"])
+
+    return jsonify({"message": "Password reset successfully. Please sign in with your new password."})
+
+
+@app.get("/api/recovery-questions/catalog")
+def recovery_question_catalog():
+    return jsonify({"questions": list(RECOVERY_QUESTION_CATALOG)})
+
+
+@app.get("/api/profile/recovery-questions")
+def get_my_recovery_questions():
+    user, error = require_user()
+    if error:
+        return error
+
+    with db() as conn:
+        rows = conn.execute(
+            """
+            SELECT question_key, question_text, updated_at
+            FROM user_recovery_questions
+            WHERE user_id = %s
+            ORDER BY id ASC
+            """,
+            (user["id"],),
+        ).fetchall()
+
+    return jsonify(
+        {
+            "catalog": list(RECOVERY_QUESTION_CATALOG),
+            "configured_questions": [
+                {
+                    "question_key": row["question_key"],
+                    "question_text": row["question_text"],
+                    "updated_at": _serialize_timestamp(row["updated_at"]),
+                }
+                for row in rows
+            ],
+            "count": len(rows),
+        }
+    )
+
+
+@app.put("/api/profile/recovery-questions")
+def save_my_recovery_questions():
+    user, error = require_user()
+    if error:
+        return error
+
+    payload = request.get_json(silent=True) or {}
+    current_password = str(payload.get("current_password") or "")
+    items = payload.get("questions")
+
+    if not current_password or not verify_password(user["password_hash"], current_password):
+        return jsonify({"error": "Current password is required to update recovery questions."}), 401
+    if not isinstance(items, list) or len(items) < 3:
+        return jsonify({"error": "Select and answer at least 3 recovery questions."}), 400
+
+    seen_keys = set()
+    prepared = []
+    for item in items:
+        if not isinstance(item, dict):
+            return jsonify({"error": "Invalid recovery question entry."}), 400
+        key = str(item.get("question_key") or "").strip()
+        answer = str(item.get("answer") or "")
+        if key not in RECOVERY_QUESTION_MAP:
+            return jsonify({"error": f"Unknown recovery question: {key}"}), 400
+        if key in seen_keys:
+            return jsonify({"error": "Duplicate recovery questions are not allowed."}), 400
+        if len(normalize_recovery_answer(answer)) < 2:
+            return jsonify({"error": "Each recovery answer must be at least 2 characters."}), 400
+        seen_keys.add(key)
+        prepared.append((key, RECOVERY_QUESTION_MAP[key], hash_recovery_answer(answer)))
+
+    with db() as conn:
+        conn.execute("DELETE FROM user_recovery_questions WHERE user_id = %s", (user["id"],))
+        for key, text, answer_digest in prepared:
+            conn.execute(
+                """
+                INSERT INTO user_recovery_questions(user_id, question_key, question_text, answer_hash)
+                VALUES(%s, %s, %s, %s)
+                """,
+                (user["id"], key, text, answer_digest),
+            )
+        conn.execute(
+            "UPDATE users SET recovery_failed_attempts = 0, recovery_locked_until = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+            (user["id"],),
+        )
+
+    return jsonify({"message": "Recovery questions saved securely.", "count": len(prepared)})
+
+
+@app.post("/api/recovery-questions/verify")
+def verify_recovery_questions():
+    limited = check_rate_limit("recovery_verify_ip", client_ip(), limit=15, window_seconds=900)
+    if limited:
+        return limited
+
+    payload = request.get_json(silent=True) or {}
+    auth_user = current_user()
+    if auth_user:
+        target_user = auth_user
+    else:
+        email = normalize_email(payload.get("email"))
+        if not valid_email(email):
+            return jsonify({"error": "Enter a valid email address."}), 400
+        with db() as conn:
+            target_user = conn.execute("SELECT * FROM users WHERE lower(email)=lower(%s)", (email,)).fetchone()
+        if not target_user:
+            return jsonify({"error": "Recovery verification failed."}), 401
+
+    now = datetime.now(timezone.utc)
+    locked_until = target_user.get("recovery_locked_until")
+    if locked_until and locked_until > now:
+        return jsonify({"error": "Too many failed recovery attempts. Account recovery is temporarily locked."}), 429
+
+    answers = payload.get("answers")
+    if not isinstance(answers, dict) or not answers:
+        return jsonify({"error": "Provide answers to all configured recovery questions."}), 400
+
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT question_key, answer_hash FROM user_recovery_questions WHERE user_id = %s",
+            (target_user["id"],),
+        ).fetchall()
+        if len(rows) < 3:
+            return jsonify({"error": "Recovery verification failed."}), 401
+
+        all_match = all(
+            verify_recovery_answer(row["answer_hash"], answers.get(row["question_key"], ""))
+            for row in rows
+        )
+        if not all_match:
+            next_attempts = int(target_user.get("recovery_failed_attempts") or 0) + 1
+            lock_time = now + timedelta(minutes=15) if next_attempts >= 5 else None
+            conn.execute(
+                "UPDATE users SET recovery_failed_attempts = %s, recovery_locked_until = %s WHERE id = %s",
+                (next_attempts, lock_time, target_user["id"]),
+            )
+            if lock_time is not None:
+                return jsonify({"error": "Too many failed recovery attempts. Account recovery is temporarily locked."}), 429
+            return jsonify({"error": "Recovery verification failed. One or more answers do not match."}), 401
+
+        conn.execute(
+            "UPDATE users SET recovery_failed_attempts = 0, recovery_locked_until = NULL WHERE id = %s",
+            (target_user["id"],),
+        )
+
+    return jsonify(
+        {
+            "verified": True,
+            "message": "Recovery answers verified. Use email-based password reset for account recovery.",
+        }
+    )
 
 
 @app.post("/api/predict")
@@ -2091,11 +2993,14 @@ def admin_list_users():
     with db() as conn:
         rows = conn.execute(
             """
-            SELECT u.id, u.email, u.name, u.role, u.phone, u.created_at,
-                   COUNT(l.id) FILTER (WHERE l.deleted_at IS NULL) AS active_loans_count,
-                   COUNT(l.id) AS total_loans_count
+            SELECT u.id, u.email, u.name, u.full_name, u.role, u.phone,
+                   u.age, u.date_of_birth, u.bank_name, u.account_holder_name, u.created_at,
+                   COUNT(DISTINCT l.id) FILTER (WHERE l.deleted_at IS NULL) AS active_loans_count,
+                   COUNT(DISTINCT l.id) AS total_loans_count,
+                   COUNT(DISTINCT rq.id) AS recovery_questions_count
             FROM users u
             LEFT JOIN loans l ON l.user_id = u.id
+            LEFT JOIN user_recovery_questions rq ON rq.user_id = u.id
             GROUP BY u.id
             ORDER BY u.id ASC
             """
@@ -2105,12 +3010,18 @@ def admin_list_users():
         {
             "id": row["id"],
             "email": row["email"],
-            "name": row["name"] or (row["email"].split("@")[0] if row["email"] else "User"),
+            "name": row["full_name"] or row["name"] or (row["email"].split("@")[0] if row["email"] else "User"),
+            "full_name": row["full_name"] or row["name"] or (row["email"].split("@")[0] if row["email"] else "User"),
             "role": row["role"],
             "phone": row["phone"] or "",
+            "age": row["age"],
+            "date_of_birth": row["date_of_birth"].isoformat() if hasattr(row["date_of_birth"], "isoformat") else row["date_of_birth"],
+            "bank_name": row["bank_name"] or "",
+            "account_holder_name": row["account_holder_name"] or "",
             "created_at": _serialize_timestamp(row["created_at"]),
             "active_loans_count": int(row["active_loans_count"] or 0),
             "total_loans_count": int(row["total_loans_count"] or 0),
+            "recovery_questions_count": int(row["recovery_questions_count"] or 0),
         }
         for row in rows
     ]

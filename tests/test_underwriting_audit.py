@@ -29,16 +29,30 @@ class UnderwritingAuditTestCase(unittest.TestCase):
         cls.test_db_url = db.get_database_url(for_tests=True)
         app.reconfigure_database(cls.test_db_url)
         app.init_db()
+        app.reset_rate_limits()
         with app.db() as conn:
-            conn.execute("TRUNCATE TABLE loans, otp_logs, users RESTART IDENTITY CASCADE")
+            conn.execute(
+                "TRUNCATE TABLE auth_sessions, email_change_requests, password_reset_tokens, user_recovery_questions, loans, otp_logs, users RESTART IDENTITY CASCADE"
+            )
         cls.client = app.app.test_client()
         cls.test_user_email = "audit.user@example.com"
         cls.test_user_password = "AuditUser!2026"
         reg = cls.client.post(
             "/api/register",
-            json={"name": "Audit User", "email": cls.test_user_email, "password": cls.test_user_password},
+            json={
+                "full_name": "Audit User",
+                "email": cls.test_user_email,
+                "password": cls.test_user_password,
+                "confirm_password": cls.test_user_password,
+            },
         )
-        assert reg.status_code == 200, reg.get_json()
+        assert reg.status_code == 201, reg.get_json()
+        login = cls.client.post(
+            "/api/login",
+            json={"email": cls.test_user_email, "password": cls.test_user_password},
+        )
+        assert login.status_code == 200, login.get_json()
+        cls.csrf_token = login.get_json()["csrf_token"]
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -305,7 +319,9 @@ class UnderwritingAuditTestCase(unittest.TestCase):
     def test_init_db_never_resets_admin_password_or_seeds_prod_defaults(self) -> None:
         try:
             with app.db() as conn:
-                conn.execute("TRUNCATE TABLE loans, otp_logs, users RESTART IDENTITY CASCADE")
+                conn.execute(
+                    "TRUNCATE TABLE auth_sessions, email_change_requests, password_reset_tokens, user_recovery_questions, loans, otp_logs, users RESTART IDENTITY CASCADE"
+                )
             with patch.object(app, "IS_PRODUCTION", True):
                 app.init_db()
                 with app.db() as conn:
@@ -323,12 +339,25 @@ class UnderwritingAuditTestCase(unittest.TestCase):
                     second_hash = conn.execute("SELECT password_hash FROM users WHERE email='secadmin@bank.test'").fetchone()["password_hash"]
             self.assertEqual(first_hash, second_hash)
         finally:
+            app.reset_rate_limits()
             with app.db() as conn:
-                conn.execute("TRUNCATE TABLE loans, otp_logs, users RESTART IDENTITY CASCADE")
+                conn.execute(
+                    "TRUNCATE TABLE auth_sessions, email_change_requests, password_reset_tokens, user_recovery_questions, loans, otp_logs, users RESTART IDENTITY CASCADE"
+                )
             self.client.post(
                 "/api/register",
-                json={"name": "Audit User", "email": self.test_user_email, "password": self.test_user_password},
+                json={
+                    "full_name": "Audit User",
+                    "email": self.test_user_email,
+                    "password": self.test_user_password,
+                    "confirm_password": self.test_user_password,
+                },
             )
+            login = self.client.post(
+                "/api/login",
+                json={"email": self.test_user_email, "password": self.test_user_password},
+            )
+            type(self).csrf_token = login.get_json()["csrf_token"]
 
     def test_cors_allowlist_enforcement(self) -> None:
         with patch.dict(os.environ, {"CORS_ALLOWED_ORIGINS": "https://app.smartloan.example"}):
@@ -383,10 +412,11 @@ class UnderwritingAuditTestCase(unittest.TestCase):
     def test_missing_fields_and_http_400_handling(self) -> None:
         login_resp = self.client.post(
             "/api/login",
-            json={"email": self.test_user_email, "password": self.test_user_password, "role": "user"},
+            json={"email": self.test_user_email, "password": self.test_user_password},
         )
         self.assertEqual(login_resp.status_code, 200)
-        resp = self.client.post("/api/predict", json={"age": 30})
+        csrf = login_resp.get_json()["csrf_token"]
+        resp = self.client.post("/api/predict", json={"age": 30}, headers={"X-CSRF-Token": csrf})
         self.assertEqual(resp.status_code, 400)
         self.assertIn("Missing fields", resp.get_json()["error"])
 
@@ -394,6 +424,7 @@ class UnderwritingAuditTestCase(unittest.TestCase):
             "/api/simulate",
             data='{"age":30,"income":NaN,"credit_score":750,"employment_status":"salaried","company_name":"Acme","work_experience":5,"loan_amount":500000,"loan_type":"Home Loan","previous_loan":"No","loan_tenure_months":60}',
             content_type="application/json",
+            headers={"X-CSRF-Token": csrf},
         )
         self.assertEqual(resp_nan.status_code, 400)
 
@@ -423,31 +454,49 @@ class UnderwritingAuditTestCase(unittest.TestCase):
         self.assertEqual(data["request_id"], "trace-health-001")
 
     def test_full_postgresql_crud_rbac_and_constraints(self) -> None:
-        from werkzeug.security import generate_password_hash
-
+        app.reset_rate_limits()
         # Create user & duplicate constraint (409)
         u_client = app.app.test_client()
         other_client = app.app.test_client()
         admin_client = app.app.test_client()
 
-        r1 = u_client.post("/api/register", json={"name": "Owner", "email": "owner.crud@example.com", "password": "OwnerPass!123"})
-        self.assertEqual(r1.status_code, 200)
+        r1 = u_client.post(
+            "/api/register",
+            json={"full_name": "Owner", "email": "owner.crud@example.com", "password": "OwnerPass!123", "confirm_password": "OwnerPass!123"},
+        )
+        self.assertEqual(r1.status_code, 201)
         owner_id = r1.get_json()["user"]["id"]
+        u_login = u_client.post("/api/login", json={"email": "owner.crud@example.com", "password": "OwnerPass!123"})
+        self.assertEqual(u_login.status_code, 200)
+        u_csrf = u_login.get_json()["csrf_token"]
 
-        r_dup = u_client.post("/api/register", json={"name": "Owner", "email": "owner.crud@example.com", "password": "OwnerPass!123"})
+        r_dup = u_client.post(
+            "/api/register",
+            json={"full_name": "Owner", "email": "owner.crud@example.com", "password": "OwnerPass!123", "confirm_password": "OwnerPass!123"},
+        )
         self.assertEqual(r_dup.status_code, 409)
 
-        r2 = other_client.post("/api/register", json={"name": "Other", "email": "other.crud@example.com", "password": "OtherPass!123"})
-        self.assertEqual(r2.status_code, 200)
+        r2 = other_client.post(
+            "/api/register",
+            json={"full_name": "Other", "email": "other.crud@example.com", "password": "OtherPass!123", "confirm_password": "OtherPass!123"},
+        )
+        self.assertEqual(r2.status_code, 201)
+        o_login = other_client.post("/api/login", json={"email": "other.crud@example.com", "password": "OtherPass!123"})
+        self.assertEqual(o_login.status_code, 200)
+        o_csrf = o_login.get_json()["csrf_token"]
 
         with app.db() as conn:
             conn.execute(
-                "INSERT INTO users(email, password_hash, name, role) VALUES(%s,%s,%s,%s) ON CONFLICT (email) DO NOTHING",
-                ("admin.crud@example.com", generate_password_hash("AdminPass!123"), "Admin Officer", "admin"),
+                "INSERT INTO users(email, password_hash, name, full_name, role) VALUES(%s,%s,%s,%s,%s) ON CONFLICT (email) DO NOTHING",
+                ("admin.crud@example.com", app.hash_password("AdminPass!123"), "Admin Officer", "Admin Officer", "admin"),
             )
 
         # CREATE loan
-        pred = u_client.post("/api/predict", json=self._base_salaried(), headers={"X-Request-ID": "e2e-create-01"})
+        pred = u_client.post(
+            "/api/predict",
+            json=self._base_salaried(),
+            headers={"X-Request-ID": "e2e-create-01", "X-CSRF-Token": u_csrf},
+        )
         self.assertEqual(pred.status_code, 200)
         self.assertEqual(pred.headers.get("X-Request-ID"), "e2e-create-01")
         loan_id = pred.get_json()["id"]
@@ -464,25 +513,33 @@ class UnderwritingAuditTestCase(unittest.TestCase):
         self.assertEqual(len(filtered.get_json()["loans"]), 1)
 
         # UPDATE (customer re-score + notes)
-        upd = u_client.patch(f"/api/loans/{loan_id}", json={"loan_amount": 1500000, "review_notes": "Adjusted amount"})
+        upd = u_client.patch(
+            f"/api/loans/{loan_id}",
+            json={"loan_amount": 1500000, "review_notes": "Adjusted amount"},
+            headers={"X-CSRF-Token": u_csrf},
+        )
         self.assertEqual(upd.status_code, 200)
         self.assertEqual(upd.get_json()["loan"]["loan_amount"], 1500000.0)
         self.assertEqual(upd.get_json()["loan"]["review_notes"], "Adjusted amount")
-        self.assertEqual(other_client.patch(f"/api/loans/{loan_id}", json={"review_notes": "Tamper"}).status_code, 403)
+        self.assertEqual(
+            other_client.patch(f"/api/loans/{loan_id}", json={"review_notes": "Tamper"}, headers={"X-CSRF-Token": o_csrf}).status_code,
+            403,
+        )
 
         # DELETE (non-admin hard delete blocked 403, soft delete 200, restore 200)
-        self.assertEqual(u_client.delete(f"/api/loans/{loan_id}?hard=true").status_code, 403)
-        soft_del = u_client.delete(f"/api/loans/{loan_id}")
+        self.assertEqual(u_client.delete(f"/api/loans/{loan_id}?hard=true", headers={"X-CSRF-Token": u_csrf}).status_code, 403)
+        soft_del = u_client.delete(f"/api/loans/{loan_id}", headers={"X-CSRF-Token": u_csrf})
         self.assertEqual(soft_del.status_code, 200)
         self.assertEqual(soft_del.get_json()["mode"], "soft")
         self.assertEqual(u_client.get(f"/api/loans/{loan_id}").status_code, 404)
-        restored = u_client.patch(f"/api/loans/{loan_id}/restore")
+        restored = u_client.patch(f"/api/loans/{loan_id}/restore", headers={"X-CSRF-Token": u_csrf})
         self.assertEqual(restored.status_code, 200)
         self.assertIsNone(restored.get_json()["loan"]["deleted_at"])
 
         # Admin stats (JOIN + GROUP BY), admin review, FK ON DELETE RESTRICT (409), cascade delete
-        login_admin = admin_client.post("/api/login", json={"email": "admin.crud@example.com", "password": "AdminPass!123", "role": "admin"})
+        login_admin = admin_client.post("/api/login", json={"email": "admin.crud@example.com", "password": "AdminPass!123"})
         self.assertEqual(login_admin.status_code, 200)
+        a_csrf = login_admin.get_json()["csrf_token"]
         stats = admin_client.get("/api/admin/stats")
         self.assertEqual(stats.status_code, 200)
         self.assertTrue(len(stats.get_json()["status_breakdown"]) >= 1)
@@ -493,15 +550,19 @@ class UnderwritingAuditTestCase(unittest.TestCase):
         self.assertTrue(any(u["email"] == "owner.crud@example.com" for u in users_resp.get_json()["users"]))
         self.assertEqual(u_client.get("/api/admin/users").status_code, 403)
 
-        admin_upd = admin_client.patch(f"/api/loans/{loan_id}", json={"status": "Manual Approval", "review_notes": "Officer verified"})
+        admin_upd = admin_client.patch(
+            f"/api/loans/{loan_id}",
+            json={"status": "Manual Approval", "review_notes": "Officer verified"},
+            headers={"X-CSRF-Token": a_csrf},
+        )
         self.assertEqual(admin_upd.status_code, 200)
         self.assertEqual(admin_upd.get_json()["loan"]["status"], "Manual Approval")
 
-        fk_block = admin_client.delete(f"/api/admin/users/{owner_id}")
+        fk_block = admin_client.delete(f"/api/admin/users/{owner_id}", headers={"X-CSRF-Token": a_csrf})
         self.assertEqual(fk_block.status_code, 409)
         self.assertEqual(fk_block.get_json()["sqlstate"], "23503")
 
-        fk_cascade = admin_client.delete(f"/api/admin/users/{owner_id}?cascade=true")
+        fk_cascade = admin_client.delete(f"/api/admin/users/{owner_id}?cascade=true", headers={"X-CSRF-Token": a_csrf})
         self.assertEqual(fk_cascade.status_code, 200)
         self.assertEqual(fk_cascade.get_json()["deleted_loans_count"], 1)
 
