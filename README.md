@@ -70,6 +70,9 @@ Detailed diagrams and component breakdowns are available in [docs/SYSTEM_ARCHITE
 
 ## Screenshots
 
+### Role-Based Login & Admin Portal
+![Role-Based Login and Admin Portal](docs/screenshots/role-based-login.jpg)
+
 ### User Dashboard & Analytics
 ![User Dashboard](docs/screenshots/user-dashboard.jpg)
 
