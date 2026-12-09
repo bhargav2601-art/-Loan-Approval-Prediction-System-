@@ -2398,67 +2398,50 @@ function Profile({ user, onUserUpdated, onLogout, onForgotPassword, onResetPassw
           </div>
         )}
 
-        {/* Account Security & Permissions */}
-        <div className="analytics-grid">
-          <form className="panel" onSubmit={submitChangePassword}>
-            <h3 className="panel-heading"><KeyRound size={17} /> Account Security</h3>
-            <label htmlFor="cur-pw">Current Password</label>
-            <PasswordInput
-              id="cur-pw"
-              value={pwForm.current_password}
-              onChange={(e) => setPwForm((f) => ({ ...f, current_password: e.target.value }))}
-              placeholder="Enter current password"
-            />
-            <label htmlFor="new-pw">New Password</label>
-            <PasswordInput
-              id="new-pw"
-              value={pwForm.new_password}
-              onChange={(e) => setPwForm((f) => ({ ...f, new_password: e.target.value }))}
-              placeholder="Min 8 chars, upper, lower, number, symbol"
-              autoComplete="new-password"
-            />
-            <label htmlFor="conf-pw">Confirm New Password</label>
-            <PasswordInput
-              id="conf-pw"
-              value={pwForm.confirm_password}
-              onChange={(e) => setPwForm((f) => ({ ...f, confirm_password: e.target.value }))}
-              placeholder="Re-enter new password"
-              autoComplete="new-password"
-            />
-            {pwError && <div className="error"><XCircle size={16} /> {pwError}</div>}
-            {pwMsg && <div className="success-banner"><CheckCircle2 size={16} /> <span>{pwMsg}</span></div>}
-            <div className="security-actions-row">
-              <button type="submit" className="primary-btn" disabled={savingPw}>
-                {savingPw ? <span className="spinner" /> : 'Change Password'}
-              </button>
-              <button type="button" className="ghost-btn" onClick={onForgotPassword}>Forgot Password</button>
-              <button type="button" className="ghost-btn" onClick={onResetPassword}>Reset Token</button>
+        {/* Account Security */}
+        <form className="panel" onSubmit={submitChangePassword}>
+          <h3 className="panel-heading"><KeyRound size={17} /> Account Security</h3>
+          <div className="form-two-col">
+            <div>
+              <label htmlFor="cur-pw">Current Password</label>
+              <PasswordInput
+                id="cur-pw"
+                value={pwForm.current_password}
+                onChange={(e) => setPwForm((f) => ({ ...f, current_password: e.target.value }))}
+                placeholder="Enter current password"
+              />
             </div>
-          </form>
-
-          <div className="panel">
-            <h3 className="panel-heading"><ShieldCheck size={17} /> Role &amp; Access Permissions</h3>
-            <div className="profile-list">
-              <div><span>Account Role</span><strong>{profile.role === 'admin' ? 'Bank Officer (ADMIN)' : 'Member (USER)'}</strong></div>
-              <div><span>Session Protection</span><strong>Database-backed HTTP-only cookie + CSRF</strong></div>
+            <div>
+              <label htmlFor="new-pw">New Password</label>
+              <PasswordInput
+                id="new-pw"
+                value={pwForm.new_password}
+                onChange={(e) => setPwForm((f) => ({ ...f, new_password: e.target.value }))}
+                placeholder="Min 8 chars, upper, lower, number, symbol"
+                autoComplete="new-password"
+              />
             </div>
-            <ul className="clean-list">
-              {profile.role === 'admin' ? (
-                <>
-                  <li><ShieldCheck size={16} /> Monitor and review all member loan applications.</li>
-                  <li><Table2 size={16} /> Manage registered member accounts and high-risk alerts.</li>
-                  <li><BarChart3 size={16} /> Analyze approval trends and ML model insights.</li>
-                </>
-              ) : (
-                <>
-                  <li><PieChart size={16} /> Submit loan applications and live what-if simulations.</li>
-                  <li><Clock3 size={16} /> Manage your own application history (view, edit, archive).</li>
-                  <li><Bot size={16} /> Use the AI Loan Assistant for personalized guidance.</li>
-                </>
-              )}
-            </ul>
+            <div>
+              <label htmlFor="conf-pw">Confirm New Password</label>
+              <PasswordInput
+                id="conf-pw"
+                value={pwForm.confirm_password}
+                onChange={(e) => setPwForm((f) => ({ ...f, confirm_password: e.target.value }))}
+                placeholder="Re-enter new password"
+                autoComplete="new-password"
+              />
+            </div>
           </div>
-        </div>
+          {pwError && <div className="error"><XCircle size={16} /> {pwError}</div>}
+          {pwMsg && <div className="success-banner"><CheckCircle2 size={16} /> <span>{pwMsg}</span></div>}
+          <div className="security-actions-row">
+            <button type="submit" className="primary-btn" disabled={savingPw}>
+              {savingPw ? <span className="spinner" /> : 'Change Password'}
+            </button>
+            <button type="button" className="ghost-btn" onClick={onForgotPassword}>Forgot Password</button>
+            <button type="button" className="ghost-btn" onClick={onResetPassword}>Reset Token</button>
+          </div>
+        </form>
 
         {/* Optional Account Recovery Questions */}
         {profile.role === 'user' && (
