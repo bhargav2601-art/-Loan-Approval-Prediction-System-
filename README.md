@@ -4,7 +4,7 @@ An explainable FinTech loan risk assessment and underwriting platform combining 
 
 - **Repository:** https://github.com/bhargav2601-art/-Loan-Approval-Prediction-System-
 - **Author:** Bhargav K (`bhargav2601-art`)
-- **Status:** Functional & regression-tested (`21/21` automated tests passing) for controlled demonstration; see [SECURITY.md](docs/SECURITY.md) for remaining production-deployment prerequisites.
+- **Status:** Functional & regression-tested (`23/23` automated tests passing) for controlled demonstration; see [SECURITY.md](docs/SECURITY.md) for remaining production-deployment prerequisites.
 
 ---
 
@@ -70,11 +70,17 @@ Detailed diagrams and component breakdowns are available in [docs/SYSTEM_ARCHITE
 
 ## Screenshots
 
-> Screenshots can be placed in `docs/screenshots/` and linked below once captured in your local environment:
-> - Landing & Authentication View *(placeholder)*
-> - Loan Application & Live Simulator *(placeholder)*
-> - Underwriting Credit-Memo Result Dashboard *(placeholder)*
-> - Admin Portfolio & Model Insights Console *(placeholder)*
+### User Dashboard & Analytics
+![User Dashboard](docs/screenshots/user-dashboard.jpg)
+
+### Loan Application & Live What-If Simulator
+![Loan Application and Simulator](docs/screenshots/loan-application-simulator.jpg)
+
+### Underwriting Decision Summary Result
+![Underwriting Result](docs/screenshots/underwriting-result.jpg)
+
+### Admin Portfolio & Review Console
+![Admin Portfolio Console](docs/screenshots/admin-portfolio-console.jpg)
 
 ---
 
@@ -122,7 +128,7 @@ Run the automated underwriting, security, financial math, and edge-case test sui
 PYTHONPATH=. python3 -W error::ResourceWarning -W error::UserWarning -m unittest discover -s tests -v
 ```
 
-Latest verified result: **21/21 tests passed** (`OK` in `1.006s`). See [docs/TESTING_REPORT.md](docs/TESTING_REPORT.md).
+Latest verified result: **23/23 tests passed**. See [docs/TESTING_REPORT.md](docs/TESTING_REPORT.md).
 
 ---
 

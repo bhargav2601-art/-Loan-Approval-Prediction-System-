@@ -1983,6 +1983,15 @@ def admin_stats():
             ORDER BY l.created_at DESC
             """
         ).fetchall()
+        archived_rows = conn.execute(
+            """
+            SELECT l.*, u.email, u.name
+            FROM loans l
+            LEFT JOIN users u ON u.id = l.user_id
+            WHERE l.deleted_at IS NOT NULL
+            ORDER BY l.deleted_at DESC
+            """
+        ).fetchall()
         duplicate_rows = conn.execute(
             """
             SELECT lower(email) AS email, COUNT(*) AS count
@@ -2007,6 +2016,12 @@ def admin_stats():
 
     loans = [loan_to_dict(row) for row in rows]
     for loan, row in zip(loans, rows):
+        loan["user_id"] = row["user_id"]
+        loan["user_email"] = row["email"] or "legacy-user"
+        loan["user_name"] = row["name"] or "Customer"
+
+    archived_loans = [loan_to_dict(row) for row in archived_rows]
+    for loan, row in zip(archived_loans, archived_rows):
         loan["user_id"] = row["user_id"]
         loan["user_email"] = row["email"] or "legacy-user"
         loan["user_name"] = row["name"] or "Customer"
@@ -2050,6 +2065,7 @@ def admin_stats():
         "approval_rate": approval_rate,
         "avg_dti": avg_dti,
         "applications": loans,
+        "archived_applications": archived_loans,
         "high_risk": high_risk[:8],
         "duplicate_users": [{"email": row["email"], "count": row["count"]} for row in duplicate_rows],
         "income_groups": income_groups,
@@ -2065,6 +2081,41 @@ def admin_stats():
             for row in status_breakdown_rows
         ],
     })
+
+
+@app.get("/api/admin/users")
+def admin_list_users():
+    _, error = require_role("admin")
+    if error:
+        return error
+
+    with db() as conn:
+        rows = conn.execute(
+            """
+            SELECT u.id, u.email, u.name, u.role, u.phone, u.created_at,
+                   COUNT(l.id) FILTER (WHERE l.deleted_at IS NULL) AS active_loans_count,
+                   COUNT(l.id) AS total_loans_count
+            FROM users u
+            LEFT JOIN loans l ON l.user_id = u.id
+            GROUP BY u.id
+            ORDER BY u.id ASC
+            """
+        ).fetchall()
+
+    users = [
+        {
+            "id": row["id"],
+            "email": row["email"],
+            "name": row["name"] or (row["email"].split("@")[0] if row["email"] else "User"),
+            "role": row["role"],
+            "phone": row["phone"] or "",
+            "created_at": _serialize_timestamp(row["created_at"]),
+            "active_loans_count": int(row["active_loans_count"] or 0),
+            "total_loans_count": int(row["total_loans_count"] or 0),
+        }
+        for row in rows
+    ]
+    return jsonify({"users": users})
 
 
 @app.delete("/api/admin/users/<int:target_user_id>")

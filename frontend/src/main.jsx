@@ -13,6 +13,8 @@ import {
   ChevronRight,
   CircleDollarSign,
   Clock3,
+  Edit3,
+  Eye,
   GraduationCap,
   Heart,
   Info,
@@ -23,14 +25,17 @@ import {
   Menu,
   MessageCircle,
   PieChart,
+  RotateCcw,
   ShieldAlert,
   ShieldCheck,
   Table2,
   Target,
   ThumbsUp,
+  Trash2,
   TrendingUp,
   UserPlus,
   UserRound,
+  Users,
   Wallet,
   X,
   XCircle,
@@ -123,7 +128,7 @@ function App() {
   }, [view]);
 
   async function refreshHistory() {
-    if (!user) return;
+    if (!user || user.role !== 'user') return;
     const data = await api('/api/history');
     setHistory(data);
   }
@@ -265,11 +270,23 @@ function App() {
         {view === 'landing' && <Landing onStart={() => setView('login')} />}
         {view === 'login' && <Login initialRole={authRole} onAuthed={(nextUser) => { setUser(nextUser); setView(nextUser.role === 'admin' ? 'admin' : 'dashboard'); }} />}
         {view === 'admin-login' && <Login initialRole="admin" onAuthed={(nextUser) => { setUser(nextUser); setView(nextUser.role === 'admin' ? 'admin' : 'dashboard'); }} />}
-        {view === 'dashboard' && user?.role === 'user' && <Dashboard user={user} history={history} onApply={startNewApplication} />}
+        {view === 'dashboard' && user?.role === 'user' && (
+          <Dashboard
+            user={user}
+            history={history}
+            onApply={startNewApplication}
+            onRefresh={refreshHistory}
+            onViewLoan={async (loanId) => {
+              const data = await api(`/api/loans/${loanId}`);
+              setLatestResult(data.loan);
+              setView('result');
+            }}
+          />
+        )}
         {view === 'apply' && user?.role === 'user' && <LoanForm resetToken={formResetToken} onResult={(result, formData) => { setLatestResult(result); setLatestFormData(formData); refreshHistory(); setView('result'); }} />}
-        {view === 'result' && user?.role === 'user' && <Result result={latestResult || history.loans[0]} onApply={startNewApplication} />}
+        {view === 'result' && user?.role === 'user' && <Result result={latestResult || history.loans[0]} onApply={startNewApplication} onBack={() => setView('dashboard')} />}
         {view === 'profile' && user && <Profile user={user} onLogout={logout} />}
-        {view === 'admin' && user?.role === 'admin' && <Admin />}
+        {view === 'admin' && user?.role === 'admin' && <Admin currentUser={user} />}
         {view === 'model-insights' && user?.role === 'admin' && <ModelInsights />}
         {user && ((['dashboard', 'apply', 'result'].includes(view) && user.role !== 'user') || (['admin', 'model-insights'].includes(view) && user.role !== 'admin')) && <AccessDenied user={user} />}
       </main>
@@ -377,7 +394,7 @@ function Login({ initialRole = 'user', onAuthed }) {
   const adminTitle = 'Admin Portal';
   const userTitle = 'Welcome Back';
   const adminDesc = 'Access the admin dashboard to manage loan applications and view analytics.';
-  const userDesc = 'Sign in to apply for loans or continue as guest to explore.';
+  const userDesc = 'Sign in or create an account to apply for loans and manage your applications.';
 
   return (
     <section className="auth-wrap">
@@ -416,20 +433,107 @@ function Login({ initialRole = 'user', onAuthed }) {
           <button className="primary-btn full" disabled={loading}>
             {loading ? <span className="spinner" /> : mode === 'register' ? 'Create Account' : "Sign In as " + (role === 'admin' ? 'Admin' : 'User')}
           </button>
-          
-          {role === 'user' && mode === 'login' && (
-            <button type="button" className="ghost-btn full" onClick={() => onAuthed({ id: 0, name: 'Guest User', email: 'guest', role: 'user' })}>
-              Continue as Guest
-            </button>
-          )}
         </form>
       </div>
     </section>
   );
 }
-function Dashboard({ user, history, onApply }) {
+function Dashboard({ user, history, onApply, onRefresh, onViewLoan }) {
   const stats = history.stats;
   const approvalRate = stats.total > 0 ? Math.round((stats.approved / stats.total) * 100) : 0;
+  const [statusFilter, setStatusFilter] = useState('');
+  const [sortBy, setSortBy] = useState('newest');
+  const [filteredLoans, setFilteredLoans] = useState(null);
+  const [actionMsg, setActionMsg] = useState('');
+  const [actionError, setActionError] = useState('');
+  const [lastArchivedId, setLastArchivedId] = useState(null);
+  const [editingLoan, setEditingLoan] = useState(null);
+  const [editForm, setEditForm] = useState({ loan_amount: '', loan_tenure_months: '', existing_loans: '', review_notes: '' });
+  const [savingEdit, setSavingEdit] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    if (!statusFilter && sortBy === 'newest') {
+      setFilteredLoans(null);
+      return undefined;
+    }
+    const params = new URLSearchParams({ sort: sortBy });
+    if (statusFilter) params.set('status', statusFilter);
+    api(`/api/history?${params.toString()}`)
+      .then((data) => {
+        if (active) setFilteredLoans(data.loans || []);
+      })
+      .catch((err) => {
+        if (active) setActionError(err.message);
+      });
+    return () => {
+      active = false;
+    };
+  }, [statusFilter, sortBy, history]);
+
+  function openEditModal(loan) {
+    setActionError('');
+    setActionMsg('');
+    setEditingLoan(loan);
+    setEditForm({
+      loan_amount: String(loan.loan_amount ?? ''),
+      loan_tenure_months: String(loan.loan_tenure ?? ''),
+      existing_loans: String(loan.existing_loans ?? '0'),
+      review_notes: loan.review_notes || '',
+    });
+  }
+
+  async function submitEdit(event) {
+    event.preventDefault();
+    if (!editingLoan) return;
+    setSavingEdit(true);
+    setActionError('');
+    try {
+      await api(`/api/loans/${editingLoan.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          loan_amount: Number(editForm.loan_amount),
+          loan_tenure_months: Number(editForm.loan_tenure_months),
+          existing_loans: Number(editForm.existing_loans || 0),
+          review_notes: editForm.review_notes,
+        }),
+      });
+      setEditingLoan(null);
+      setActionMsg('Loan application updated and re-scored.');
+      if (onRefresh) await onRefresh();
+    } catch (err) {
+      setActionError(err.message);
+    } finally {
+      setSavingEdit(false);
+    }
+  }
+
+  async function archiveLoan(loanId) {
+    setActionError('');
+    setActionMsg('');
+    try {
+      await api(`/api/loans/${loanId}`, { method: 'DELETE' });
+      setLastArchivedId(loanId);
+      setActionMsg('Loan moved to archive.');
+      if (onRefresh) await onRefresh();
+    } catch (err) {
+      setActionError(err.message);
+    }
+  }
+
+  async function restoreLoan(loanId) {
+    setActionError('');
+    try {
+      await api(`/api/loans/${loanId}/restore`, { method: 'PATCH', body: '{}' });
+      setLastArchivedId(null);
+      setActionMsg('Loan application restored.');
+      if (onRefresh) await onRefresh();
+    } catch (err) {
+      setActionError(err.message);
+    }
+  }
+
+  const displayedLoans = filteredLoans ?? history.loans;
 
   const doughnutData = useMemo(() => ({
     labels: ['Approved', 'Manual Approval', 'Rejected'],
@@ -491,9 +595,66 @@ function Dashboard({ user, history, onApply }) {
 
       {/* Recent applications */}
       <div className="panel">
-        <h3>Recent applications</h3>
-        <HistoryTable loans={history.loans} />
+        <div className="panel-title-row">
+          <h3>Recent applications</h3>
+          <div className="table-controls">
+            <select aria-label="Filter applications by status" value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}>
+              <option value="">All statuses</option>
+              <option value="Approved">Approved</option>
+              <option value="Manual Approval">Manual Approval</option>
+              <option value="Rejected">Rejected</option>
+            </select>
+            <select aria-label="Sort applications" value={sortBy} onChange={(event) => setSortBy(event.target.value)}>
+              <option value="newest">Newest first</option>
+              <option value="oldest">Oldest first</option>
+              <option value="risk_desc">Highest risk</option>
+              <option value="amount_desc">Highest amount</option>
+            </select>
+          </div>
+        </div>
+        {actionError && <div className="error"><XCircle size={16} /> {actionError}</div>}
+        {actionMsg && (
+          <div className="notice-banner">
+            <span>{actionMsg}</span>
+            {lastArchivedId && (
+              <button type="button" className="table-action-btn" onClick={() => restoreLoan(lastArchivedId)}>
+                <RotateCcw size={14} /> Restore
+              </button>
+            )}
+          </div>
+        )}
+        <HistoryTable
+          loans={displayedLoans}
+          onView={(loan) => onViewLoan && onViewLoan(loan.id)}
+          onEdit={openEditModal}
+          onArchive={(loan) => archiveLoan(loan.id)}
+        />
       </div>
+
+      {editingLoan && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Edit loan application">
+          <div className="modal-card">
+            <div className="modal-head">
+              <h3>Edit &amp; Re-score Application #{editingLoan.id}</h3>
+              <button type="button" className="icon-btn" onClick={() => setEditingLoan(null)} aria-label="Close"><X size={18} /></button>
+            </div>
+            <form onSubmit={submitEdit}>
+              <label>Loan amount (₹)</label>
+              <input type="number" min="1" value={editForm.loan_amount} onChange={(e) => setEditForm((f) => ({ ...f, loan_amount: e.target.value }))} required />
+              <label>Loan tenure (months, 12–360)</label>
+              <input type="number" min="12" max="360" value={editForm.loan_tenure_months} onChange={(e) => setEditForm((f) => ({ ...f, loan_tenure_months: e.target.value }))} required />
+              <label>Existing EMIs / loans (₹)</label>
+              <input type="number" min="0" value={editForm.existing_loans} onChange={(e) => setEditForm((f) => ({ ...f, existing_loans: e.target.value }))} required />
+              <label>Applicant notes</label>
+              <textarea rows={3} value={editForm.review_notes} onChange={(e) => setEditForm((f) => ({ ...f, review_notes: e.target.value }))} placeholder="Optional notes for your application" />
+              <div className="modal-actions">
+                <button type="button" className="secondary-btn" onClick={() => setEditingLoan(null)}>Cancel</button>
+                <button type="submit" className="primary-btn" disabled={savingEdit}>{savingEdit ? <span className="spinner" /> : 'Save & Re-score'}</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </section>
   );
 }
@@ -523,14 +684,14 @@ function LoanRow({ loan }) {
   );
 }
 
-function HistoryTable({ loans }) {
+function HistoryTable({ loans, onView, onEdit, onArchive }) {
   if (loans.length === 0) {
     return <p className="muted">No applications yet. Run your first AI decision.</p>;
   }
   return (
     <div className="admin-table">
       <div className="admin-row user-history header">
-        <span>Date</span><span>Amount</span><span>Employment</span><span>Status</span><span>Risk</span><span>Confidence</span>
+        <span>Date</span><span>Amount</span><span>Employment</span><span>Status</span><span>Risk</span><span>Confidence</span><span>Actions</span>
       </div>
       {loans.map((loan) => (
         <div className="admin-row user-history" key={loan.id}>
@@ -540,6 +701,11 @@ function HistoryTable({ loans }) {
           <span data-label="Status"><span className={`status ${(loan.status || '').toLowerCase().replace(/\s+/g, '-')}`}>{loan.status}</span></span>
           <span data-label="Risk">{loan.risk_score}/100</span>
           <span data-label="Confidence">{formatPercent(loan.confidence_score)}</span>
+          <span data-label="Actions" className="row-actions">
+            {onView && <button type="button" className="table-action-btn" onClick={() => onView(loan)} title="View details"><Eye size={14} /> View</button>}
+            {onEdit && <button type="button" className="table-action-btn" onClick={() => onEdit(loan)} title="Edit & re-score"><Edit3 size={14} /> Edit</button>}
+            {onArchive && <button type="button" className="table-action-btn danger" onClick={() => onArchive(loan)} title="Archive"><Trash2 size={14} /></button>}
+          </span>
         </div>
       ))}
     </div>
@@ -1186,7 +1352,7 @@ const TIMELINE_STEPS = [
   { id: 'decision', label: 'Final Decision', desc: 'Combined risk score determines outcome' },
 ];
 
-function Result({ result, onApply }) {
+function Result({ result, onApply, onBack }) {
   if (!result) return (
     <section className="panel empty-state">
       <h2>No result yet</h2>
@@ -1252,11 +1418,12 @@ function Result({ result, onApply }) {
             <p>{toneCopy}</p>
           </div>
           <div className="decision-actions">
+            {onBack && <button className="ghost-btn" onClick={onBack}>Back to Dashboard</button>}
             <button className="secondary-btn" onClick={onApply}>New Scenario</button>
           </div>
         </div>
         <div className="metric-grid decision-metrics">
-          <Metric label="Monthly EMI"     value={currency(result.calculated_emi)} />
+          <Metric label="Monthly EMI"     value={currency(result.calculated_emi ?? result.monthly_emi)} />
           <Metric label="Interest Rate"   value={formatPercent(result.interest_rate)} />
           <Metric label="Approval Odds"   value={formatPercent(result.approval_probability)} />
           <Metric label="Confidence"      value={formatPercent(result.confidence_score)} />
@@ -1340,6 +1507,7 @@ function Result({ result, onApply }) {
       <div className="result-col">
         <div className="panel">
           <h3 className="panel-heading"><Landmark size={17} /> Decision Explanation</h3>
+          {result.review_notes && <div className="notice-banner"><strong>Review Notes:</strong> {result.review_notes}</div>}
           {result.warning_message && <div className="warning-banner">{result.warning_message}</div>}
           {uw.manual_review && <div className="review-banner">Manual approval required before final sanction.</div>}
           {positiveItems.length > 0 && (
@@ -1521,7 +1689,7 @@ function Chatbot() {
           </div>
           <div className="chat-input">
             <input value={message} onChange={(event) => setMessage(event.target.value)} onKeyDown={(event) => event.key === 'Enter' && send()} placeholder="Ask about EMI, DTI, home loans, credit score..." />
-            <button onClick={send}><ArrowRight size={18} /></button>
+            <button type="button" onClick={() => send()} aria-label="Send message"><ArrowRight size={18} /></button>
           </div>
         </div>
       )}
@@ -1530,16 +1698,103 @@ function Chatbot() {
   );
 }
 
-function Admin() {
+function Admin({ currentUser }) {
   const [stats, setStats] = useState(null);
+  const [users, setUsers] = useState([]);
   const [error, setError] = useState('');
+  const [actionMsg, setActionMsg] = useState('');
+  const [actionError, setActionError] = useState('');
+  const [reviewingLoan, setReviewingLoan] = useState(null);
+  const [reviewStatus, setReviewStatus] = useState('Approved');
+  const [reviewNotes, setReviewNotes] = useState('');
+  const [savingReview, setSavingReview] = useState(false);
+  const [cascadePromptUser, setCascadePromptUser] = useState(null);
+
+  async function loadAdminData() {
+    const [statsData, usersData] = await Promise.all([
+      api('/api/admin/stats'),
+      api('/api/admin/users'),
+    ]);
+    setStats(statsData);
+    setUsers(usersData.users || []);
+  }
 
   useEffect(() => {
-    api('/api/admin/stats').then(setStats).catch((err) => setError(err.message));
+    loadAdminData().catch((err) => setError(err.message));
   }, []);
 
-  if (error) return <section className="panel empty-state"><h2>{error}</h2><p>Login with the bank officer account: admin@loanai.com</p></section>;
-  if (!stats) return <section className="panel empty-state"><span className="spinner" /></section>;
+  function openReviewModal(loan) {
+    setActionError('');
+    setActionMsg('');
+    setReviewingLoan(loan);
+    setReviewStatus(['Approved', 'Manual Approval', 'Rejected'].includes(loan.status) ? loan.status : 'Manual Approval');
+    setReviewNotes(loan.review_notes || '');
+  }
+
+  async function saveLoanReview(event) {
+    event.preventDefault();
+    if (!reviewingLoan) return;
+    setSavingReview(true);
+    setActionError('');
+    try {
+      await api(`/api/loans/${reviewingLoan.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: reviewStatus, review_notes: reviewNotes }),
+      });
+      setReviewingLoan(null);
+      setActionMsg(`Application #${reviewingLoan.id} updated to ${reviewStatus}.`);
+      await loadAdminData();
+    } catch (err) {
+      setActionError(err.message);
+    } finally {
+      setSavingReview(false);
+    }
+  }
+
+  async function deleteOrArchiveLoan(loanId, hard = false) {
+    setActionError('');
+    setActionMsg('');
+    try {
+      await api(`/api/loans/${loanId}${hard ? '?hard=true' : ''}`, { method: 'DELETE' });
+      setReviewingLoan(null);
+      setActionMsg(hard ? `Application #${loanId} permanently deleted.` : `Application #${loanId} archived.`);
+      await loadAdminData();
+    } catch (err) {
+      setActionError(err.message);
+    }
+  }
+
+  async function restoreLoan(loanId) {
+    setActionError('');
+    setActionMsg('');
+    try {
+      await api(`/api/loans/${loanId}/restore`, { method: 'PATCH', body: '{}' });
+      setActionMsg(`Application #${loanId} restored.`);
+      await loadAdminData();
+    } catch (err) {
+      setActionError(err.message);
+    }
+  }
+
+  async function deleteUserAccount(targetUser, cascade = false) {
+    setActionError('');
+    setActionMsg('');
+    setCascadePromptUser(null);
+    try {
+      await api(`/api/admin/users/${targetUser.id}${cascade ? '?cascade=true' : ''}`, { method: 'DELETE' });
+      setActionMsg(`User ${targetUser.email} deleted.`);
+      await loadAdminData();
+    } catch (err) {
+      if (err.status === 409 && !cascade) {
+        setCascadePromptUser(targetUser);
+      } else {
+        setActionError(err.message);
+      }
+    }
+  }
+
+  if (error) return <section className="panel empty-state"><h2>{error}</h2><p>Sign in with an administrator account to access portfolio controls.</p></section>;
+  if (!stats) return <section className="panel empty-state"><span className="spinner dark" /></section>;
 
   const data = { labels: ['Approved', 'Manual Approval', 'Rejected'], datasets: [{ data: [stats.approved, stats.risky, stats.rejected], backgroundColor: ['#16a34a', '#f59e0b', '#ef4444'], borderWidth: 0 }] };
   const incomeData = {
@@ -1551,9 +1806,14 @@ function Admin() {
     datasets: [{ label: 'Affected applications', data: stats.factor_impact.map((item) => item.count), backgroundColor: '#2563eb', borderRadius: 8 }],
   };
 
+  const archivedApps = stats.archived_applications || [];
+
   return (
     <section className="dashboard">
       <div className="section-head"><div><span className="eyebrow"><ShieldCheck size={16} /> Admin console</span><h2>Portfolio overview</h2></div></div>
+      {actionError && <div className="error"><XCircle size={16} /> {actionError}</div>}
+      {actionMsg && <div className="notice-banner"><span>{actionMsg}</span></div>}
+
       <div className="stat-grid">
         <Stat icon={UserRound} label="Users" value={stats.total_users} />
         <Stat icon={CircleDollarSign} label="Applications" value={stats.total_applications} />
@@ -1581,22 +1841,98 @@ function Admin() {
         </div>
         <div className="panel"><h3>High-risk users list</h3><div className="table-list">{stats.high_risk.length === 0 && <p className="muted">No high-risk applications yet.</p>}{stats.high_risk.map((loan) => <LoanRow key={loan.id} loan={loan} />)}</div></div>
       </div>
+
       <div className="panel">
-        <h3>All loan applications</h3>
+        <div className="panel-title-row">
+          <h3>All loan applications</h3>
+          <span className="muted">{stats.applications.length} active</span>
+        </div>
+        {stats.applications.length === 0 ? (
+          <p className="muted">No active loan applications yet.</p>
+        ) : (
+          <div className="admin-table">
+            <div className="admin-row admin-actions-row header"><span>User ID</span><span>Email</span><span>Income</span><span>Loan</span><span>Result</span><span>Risk</span><span>Actions</span></div>
+            {stats.applications.map((loan) => (
+              <div className="admin-row admin-actions-row" key={loan.id}>
+                <span data-label="User ID">#{loan.user_id}</span>
+                <span data-label="Email" className="cell-email">{loan.user_email}</span>
+                <span data-label="Income">{currency(loan.income)}</span>
+                <span data-label="Loan">{currency(loan.loan_amount)}</span>
+                <span data-label="Result"><span className={`status ${(loan.status || '').toLowerCase().replace(/\s+/g, '-')}`}>{loan.status}</span></span>
+                <span data-label="Risk">{loan.risk_score}</span>
+                <span data-label="Actions" className="row-actions">
+                  <button type="button" className="table-action-btn" onClick={() => openReviewModal(loan)}><Edit3 size={14} /> Review</button>
+                  <button type="button" className="table-action-btn danger" onClick={() => deleteOrArchiveLoan(loan.id, false)} title="Archive application"><Trash2 size={14} /></button>
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {archivedApps.length > 0 && (
+        <div className="panel">
+          <div className="panel-title-row">
+            <h3>Archived applications</h3>
+            <span className="muted">{archivedApps.length} archived</span>
+          </div>
+          <div className="admin-table">
+            <div className="admin-row admin-actions-row header"><span>App ID</span><span>Email</span><span>Income</span><span>Loan</span><span>Result</span><span>Risk</span><span>Actions</span></div>
+            {archivedApps.map((loan) => (
+              <div className="admin-row admin-actions-row" key={`arch-${loan.id}`}>
+                <span data-label="App ID">#{loan.id}</span>
+                <span data-label="Email" className="cell-email">{loan.user_email}</span>
+                <span data-label="Income">{currency(loan.income)}</span>
+                <span data-label="Loan">{currency(loan.loan_amount)}</span>
+                <span data-label="Result"><span className={`status ${(loan.status || '').toLowerCase().replace(/\s+/g, '-')}`}>{loan.status}</span></span>
+                <span data-label="Risk">{loan.risk_score}</span>
+                <span data-label="Actions" className="row-actions">
+                  <button type="button" className="table-action-btn" onClick={() => restoreLoan(loan.id)}><RotateCcw size={14} /> Restore</button>
+                  <button type="button" className="table-action-btn danger" onClick={() => deleteOrArchiveLoan(loan.id, true)} title="Delete permanently"><Trash2 size={14} /> Purge</button>
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div className="panel">
+        <div className="panel-title-row">
+          <h3 className="panel-heading"><Users size={17} /> Registered Users</h3>
+          <span className="muted">{users.length} accounts</span>
+        </div>
+        {cascadePromptUser && (
+          <div className="warning-banner cascade-prompt">
+            <span><strong>{cascadePromptUser.email}</strong> has linked loan records. Permanently delete this user and all their loans?</span>
+            <div className="row-actions">
+              <button type="button" className="table-action-btn danger" onClick={() => deleteUserAccount(cascadePromptUser, true)}>Delete User &amp; Loans</button>
+              <button type="button" className="table-action-btn" onClick={() => setCascadePromptUser(null)}>Cancel</button>
+            </div>
+          </div>
+        )}
         <div className="admin-table">
-          <div className="admin-row header"><span>User ID</span><span>Email</span><span>Income</span><span>Loan</span><span>Result</span><span>Risk</span></div>
-          {stats.applications.map((loan) => (
-            <div className="admin-row" key={loan.id}>
-              <span data-label="User ID">#{loan.user_id}</span>
-              <span data-label="Email" className="cell-email">{loan.user_email}</span>
-              <span data-label="Income">{currency(loan.income)}</span>
-              <span data-label="Loan">{currency(loan.loan_amount)}</span>
-              <span data-label="Result"><span className={`status ${(loan.status || '').toLowerCase().replace(/\s+/g, '-')}`}>{loan.status}</span></span>
-              <span data-label="Risk">{loan.risk_score}</span>
+          <div className="admin-row users-row header"><span>ID</span><span>Name</span><span>Email</span><span>Role</span><span>Loans</span><span>Actions</span></div>
+          {users.map((u) => (
+            <div className="admin-row users-row" key={u.id}>
+              <span data-label="ID">#{u.id}</span>
+              <span data-label="Name">{u.name}</span>
+              <span data-label="Email" className="cell-email">{u.email}</span>
+              <span data-label="Role"><span className={`status ${u.role === 'admin' ? 'approved' : 'manual-approval'}`}>{u.role}</span></span>
+              <span data-label="Loans">{u.active_loans_count} active / {u.total_loans_count} total</span>
+              <span data-label="Actions" className="row-actions">
+                {currentUser?.id === u.id ? (
+                  <span className="muted">Current</span>
+                ) : (
+                  <button type="button" className="table-action-btn danger" onClick={() => deleteUserAccount(u, false)}>
+                    <Trash2 size={14} /> Delete
+                  </button>
+                )}
+              </span>
             </div>
           ))}
         </div>
       </div>
+
       <div className="analytics-grid">
         <div className="panel">
           <h3>Suspicious entries</h3>
@@ -1618,6 +1954,43 @@ function Admin() {
           </div>
         </div>
       </div>
+
+      {reviewingLoan && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Review loan application">
+          <div className="modal-card">
+            <div className="modal-head">
+              <h3>Review Application #{reviewingLoan.id}</h3>
+              <button type="button" className="icon-btn" onClick={() => setReviewingLoan(null)} aria-label="Close"><X size={18} /></button>
+            </div>
+            <div className="review-summary">
+              <div><span>Applicant</span><strong>{reviewingLoan.user_name} ({reviewingLoan.user_email})</strong></div>
+              <div><span>Loan Amount</span><strong>{currency(reviewingLoan.loan_amount)} · {reviewingLoan.loan_type}</strong></div>
+              <div><span>Income / Credit</span><strong>{currency(reviewingLoan.income)}/mo · Score {reviewingLoan.credit_score}</strong></div>
+              <div><span>Risk / DTI</span><strong>{reviewingLoan.risk_score}/100 · {formatPercent(reviewingLoan.metrics?.dti_ratio)} DTI</strong></div>
+            </div>
+            {reviewingLoan.fraud_flags?.length > 0 && (
+              <div className="warning-banner">Flags: {reviewingLoan.fraud_flags.join('; ')}</div>
+            )}
+            <form onSubmit={saveLoanReview}>
+              <label>Underwriting Decision</label>
+              <select value={reviewStatus} onChange={(e) => setReviewStatus(e.target.value)}>
+                <option value="Approved">Approved</option>
+                <option value="Manual Approval">Manual Approval</option>
+                <option value="Rejected">Rejected</option>
+              </select>
+              <label>Officer Review Notes</label>
+              <textarea rows={3} value={reviewNotes} onChange={(e) => setReviewNotes(e.target.value)} placeholder="Add decision rationale or verification notes..." />
+              <div className="modal-actions">
+                <button type="button" className="table-action-btn danger" onClick={() => deleteOrArchiveLoan(reviewingLoan.id, true)}>Delete Permanently</button>
+                <div className="row-actions">
+                  <button type="button" className="secondary-btn" onClick={() => setReviewingLoan(null)}>Cancel</button>
+                  <button type="submit" className="primary-btn" disabled={savingReview}>{savingReview ? <span className="spinner" /> : 'Save Decision'}</button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

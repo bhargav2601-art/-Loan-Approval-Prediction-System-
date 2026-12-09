@@ -486,6 +486,12 @@ class UnderwritingAuditTestCase(unittest.TestCase):
         stats = admin_client.get("/api/admin/stats")
         self.assertEqual(stats.status_code, 200)
         self.assertTrue(len(stats.get_json()["status_breakdown"]) >= 1)
+        self.assertIn("archived_applications", stats.get_json())
+
+        users_resp = admin_client.get("/api/admin/users")
+        self.assertEqual(users_resp.status_code, 200)
+        self.assertTrue(any(u["email"] == "owner.crud@example.com" for u in users_resp.get_json()["users"]))
+        self.assertEqual(u_client.get("/api/admin/users").status_code, 403)
 
         admin_upd = admin_client.patch(f"/api/loans/{loan_id}", json={"status": "Manual Approval", "review_notes": "Officer verified"})
         self.assertEqual(admin_upd.status_code, 200)
