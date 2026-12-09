@@ -24,7 +24,7 @@ cd -Loan-Approval-Prediction-System-
 cp .env.example .env
 ```
 
-For local development, defaults in `.env.example` work out of the box (`APP_ENV=development`). If you want demo users or an initial admin account created on a fresh SQLite database, set `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `SEED_DEMO_USERS=true`, `DEMO_CUSTOMER_EMAIL`, and `DEMO_CUSTOMER_PASSWORD` in `.env` before running `db_setup.py`.
+For local development, defaults in `.env.example` work with your local PostgreSQL (`psql`) setup (`APP_ENV=development`). If you want demo users or an initial admin account created on a fresh PostgreSQL database (`smartloan_db`), set `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `SEED_DEMO_USERS=true`, `DEMO_CUSTOMER_EMAIL`, and `DEMO_CUSTOMER_PASSWORD` in `.env` before running `db_setup.py`.
 
 ### Step 3: Install Python Dependencies & Initialize Database
 

@@ -5,7 +5,7 @@
 **Domain:** FinTech | Machine Learning | Credit Risk Assessment  
 **Backend:** Python, Flask  
 **Frontend:** React / HTML / CSS / JavaScript  
-**Database:** SQLite  
+**Database:** PostgreSQL (`psql` / `psycopg`)  
 **Machine Learning:** Scikit-learn, Random Forest  
 **Status:** Functional project — controlled demonstration ready; production security hardening pending.
 
@@ -65,7 +65,7 @@ This project addresses these challenges through a combination of machine learnin
 | ML Algorithm | Random Forest Classifier |
 | Data Processing | Pandas, NumPy |
 | Model Serialization | Pickle |
-| Database | SQLite |
+| Database | PostgreSQL (`psql` / `psycopg`) |
 | API Communication | REST API |
 | Testing | Python unittest |
 
@@ -380,7 +380,7 @@ The exact API endpoint inventory and request/response schemas should be maintain
 
 # 11. Database
 
-The application uses SQLite for persistent application data.
+The application uses PostgreSQL (`psql` / `psycopg`) for persistent application data.
 
 The database supports application-level data storage and user-related functionality.
 

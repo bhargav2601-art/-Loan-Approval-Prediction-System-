@@ -392,7 +392,7 @@ For detailed documentation, see:
 Before using in production, verify:
 
 - [ ] Backend running: `curl http://localhost:5000/api/me`
-- [ ] Database initialized: Check `loan.db` exists
+- [ ] Database initialized: Check PostgreSQL (`smartloan_db`) via `psql` or `python3 db_setup.py`
 - [ ] Model loaded: `model.pkl` in app directory
 - [ ] Frontend builds: `npm run build` succeeds
 - [ ] No console errors: F12 → Console is clean

@@ -35,7 +35,6 @@ from underwriting_engine import (
 )
 
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "loan.db"
 MODELS_DIR = BASE_DIR / "models"
 LATEST_MODEL_PATH = MODELS_DIR / "model_latest.pkl"
 MODEL_PATH = BASE_DIR / "model.pkl"

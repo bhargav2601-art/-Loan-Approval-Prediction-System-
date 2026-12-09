@@ -77,7 +77,7 @@ erDiagram
 ### 3. `loans`
 - Stores each submitted `/api/predict` decision linked to `users(id)`.
 - `reasons`, `suggestions`, `fraud_flags`, and `top_factors` are stored as JSON-encoded strings.
-- `init_db()` runs idempotent `PRAGMA table_info(loans)` column checks (`ALTER TABLE loans ADD COLUMN ...`) for schema upgrades and normalizes legacy `self-employed` / `self employed` strings to `business`.
+- `init_schema()` in `db.py` runs idempotent `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` statements and `CREATE INDEX IF NOT EXISTS` index definitions, while `init_db()` normalizes legacy `self-employed` / `self employed` strings to `business`.
 
 ---
 

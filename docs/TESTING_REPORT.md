@@ -7,8 +7,8 @@ PYTHONPATH=. python3 -W error::ResourceWarning -W error::UserWarning -m unittest
 ```
 
 - **Test File:** [tests/test_underwriting_audit.py](../tests/test_underwriting_audit.py)
-- **Execution Mode:** Strict warning escalation (`ResourceWarning` and `UserWarning` treated as test errors) against an isolated temporary copy of `loan.db`.
-- **Result:** **21/21 tests passed** (`OK` in `1.006s`).
+- **Execution Mode:** Strict warning escalation (`ResourceWarning` and `UserWarning` treated as test errors) against an isolated PostgreSQL test database (`smartloan_test`).
+- **Result:** **23/23 tests passed** (`OK`).
 
 ---
 
@@ -42,5 +42,5 @@ PYTHONPATH=. python3 -W error::ResourceWarning -W error::UserWarning -m unittest
 
 ## Known Testing Limitations
 
-- Tests execute against Flask's test client and an isolated SQLite copy rather than a live multi-worker WSGI + PostgreSQL production cluster.
+- Tests execute against Flask's test client and a local PostgreSQL test database (`smartloan_test`) rather than a live multi-worker WSGI production cluster.
 - `frontend/` has no automated Jest/Vitest unit suite; UI changes were verified via `vite build` (`1,580` modules) and live browser inspection.

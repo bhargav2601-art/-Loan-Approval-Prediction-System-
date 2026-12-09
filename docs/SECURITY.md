@@ -37,5 +37,4 @@ SmartLoan AI is **ready for controlled demonstration**, but the following must b
 | High | External SMS gateway in `/api/send_otp` | Production suppresses `dev_otp`, but an SMS provider (e.g., Twilio) is not yet wired to deliver OTPs. |
 | High | Brute-force & rate limiting | `/api/login`, `/api/send_otp`, `/api/verify_otp`, and `/api/register` do not yet enforce per-IP/per-account throttling or lockout. |
 | High | Production WSGI server & TLS termination | `python3 app.py` invokes Flask's built-in server; deploy behind Gunicorn/Waitress and HTTPS reverse proxy. |
-| Medium | Multi-user database concurrency | SQLite (`loan.db`) is single-writer; migrate to PostgreSQL for concurrent multi-worker production workloads. |
 | Low | Plaintext OTP storage at rest | `otp_logs.otp` stores short-lived 6-digit codes as text rather than HMAC/hashed digests. |

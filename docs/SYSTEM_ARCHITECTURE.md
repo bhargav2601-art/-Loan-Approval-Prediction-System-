@@ -2,7 +2,7 @@
 
 ## 1. High-Level Architecture
 
-SmartLoan AI uses a two-tier web architecture with an embedded Scikit-learn inference pipeline and SQLite storage.
+SmartLoan AI uses a two-tier web architecture with an embedded Scikit-learn inference pipeline and PostgreSQL (`psql`) storage.
 
 ```mermaid
 flowchart LR
@@ -23,7 +23,7 @@ flowchart LR
     end
 
     subgraph Data["Persistence & Artifacts"]
-        DB[(SQLite - loan.db)]
+        DB[(PostgreSQL - smartloan_db)]
         Bundle[("Model Bundle v4 (.pkl)")]
         Static["Confusion Matrix Image (static/)"]
     end
@@ -54,7 +54,7 @@ sequenceDiagram
     participant Pre as pre_model_policy_validation
     participant RF as Random Forest Pipeline
     participant UW as underwriting_engine.evaluate
-    participant DB as SQLite (loan.db)
+    participant DB as PostgreSQL (smartloan_db)
 
     User->>UI: Submit loan application
     UI->>API: POST /api/predict (JSON)

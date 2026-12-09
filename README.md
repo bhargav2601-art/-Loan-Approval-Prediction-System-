@@ -39,7 +39,7 @@ SmartLoan AI solves this by layering:
 | Backend | Python 3.13, Flask 3.1.0, Werkzeug |
 | Frontend | React 18.3, Vite 6.0, Chart.js 4.4, Lucide Icons |
 | Machine Learning | Scikit-learn 1.8.0 (`RandomForestClassifier`, `Pipeline`, `ColumnTransformer`), Pandas 2.3.0, NumPy 2.4.4 |
-| Database | SQLite (`sqlite3` with context-managed connection closing) |
+| Database | PostgreSQL (`psycopg` + `psycopg_pool` via `psql`) |
 | Testing | Python `unittest` (`tests/test_underwriting_audit.py`) |
 
 ---
@@ -59,7 +59,7 @@ flowchart TD
     FEAT --> UW[Underwriting Engine - underwriting_engine.py]
     BLEND --> UW
     UW --> DEC{Final Decision}
-    DEC -->|Approved| OUT[Explainable Result + SQLite Persistence]
+    DEC -->|Approved| OUT[Explainable Result + PostgreSQL Persistence]
     DEC -->|Manual Approval| OUT
     DEC -->|Rejected| OUT
 ```
@@ -144,7 +144,8 @@ Latest verified result: **23/23 tests passed**. See [docs/TESTING_REPORT.md](doc
 ├── underwriting_engine.py         # Consistency, financial ratios, risk scoring, decision tree
 ├── underwriting_rules.py          # Legacy rules module (retained & aligned; not active in app.py)
 ├── train_model.py                 # Synthetic dataset generator + Random Forest training pipeline
-├── db_setup.py                    # SQLite schema initializer entry point
+├── db.py                          # PostgreSQL connection pool, schema, and query proxy
+├── db_setup.py                    # PostgreSQL schema initializer entry point
 ├── loan_data.csv                  # Synthetic training dataset (4,360 rows, no PII)
 ├── model.pkl                      # Fallback trained model bundle (artifact v4)
 ├── models/
@@ -181,8 +182,8 @@ Latest verified result: **23/23 tests passed**. See [docs/TESTING_REPORT.md](doc
 | [API_DOCUMENTATION.md](docs/API_DOCUMENTATION.md) | Exact Flask endpoints, request/response payloads, auth & errors |
 | [ML_MODEL_DOCUMENTATION.md](docs/ML_MODEL_DOCUMENTATION.md) | Random Forest artifact v4, 17 features, validation metrics |
 | [UNDERWRITING_LOGIC.md](docs/UNDERWRITING_LOGIC.md) | EMI, DTI, annualized LTI, consistency rules, risk scoring |
-| [DATABASE_DOCUMENTATION.md](docs/DATABASE_DOCUMENTATION.md) | SQLite schema (`users`, `otp_logs`, `loans`) and migrations |
-| [TESTING_REPORT.md](docs/TESTING_REPORT.md) | Executed test commands, 21 test cases, results & warnings check |
+| [DATABASE_DOCUMENTATION.md](docs/DATABASE_DOCUMENTATION.md) | PostgreSQL schema (`users`, `otp_logs`, `loans`) and migrations |
+| [TESTING_REPORT.md](docs/TESTING_REPORT.md) | Executed test commands, test cases, results & warnings check |
 | [SECURITY.md](docs/SECURITY.md) | Implemented security controls & remaining production requirements |
 | [INSTALLATION_GUIDE.md](docs/INSTALLATION_GUIDE.md) | Step-by-step setup, build, and deployment configuration |
 
@@ -192,5 +193,5 @@ Latest verified result: **23/23 tests passed**. See [docs/TESTING_REPORT.md](doc
 
 - **Synthetic Training Data:** `model_latest.pkl` is trained on 4,360 synthetic rows from `train_model.py`, not real bureau/repayment data.
 - **Decision Support Only:** Policy thresholds and ML probabilities are configurable baselines, not regulated lender underwriting approvals.
-- **Pending Production Controls:** Live SMS gateway integration in `/api/send_otp`, login/OTP rate limiting, WSGI process manager (e.g., Gunicorn), and PostgreSQL migration for concurrent writes (see [docs/SECURITY.md](docs/SECURITY.md)).
+- **Pending Production Controls:** Live SMS gateway integration in `/api/send_otp`, login/OTP rate limiting, and WSGI process manager (e.g., Gunicorn) (see [docs/SECURITY.md](docs/SECURITY.md)).
 - **Future Enhancements:** Credit bureau API integration, OCR income document verification, SHAP explanations, model drift monitoring, and OpenAPI/Swagger specs.

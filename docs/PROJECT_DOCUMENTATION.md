@@ -22,7 +22,7 @@ The system issues one of three mutually distinct statuses:
 
 | File | Role |
 |---|---|
-| `app.py` | Flask application factory, security/CORS middleware, SQLite access (`db()`), auth/OTP endpoints, input validation, ML probability blending, REST APIs, and static SPA serving. |
+| `app.py` | Flask application factory, security/CORS middleware, PostgreSQL access (`db()` via `db.py`), auth/OTP endpoints, input validation, ML probability blending, REST APIs, and static SPA serving. |
 | `risk_engine.py` | Shared eligible-income helper (`calculate_eligible_monthly_income`), loan-type pricing (`LOAN_TYPE_BASE_RATES`), reducing-balance `calculate_emi`, and 17-feature `engineer_features`. |
 | `underwriting_engine.py` | Sub-engines for cross-field consistency (`_consistency_engine`), 9 financial ratios (`calculate_financial_ratios`), age-salary & business-maturity checks, composite risk scoring, and decision tree (`evaluate`). |
 | `underwriting_rules.py` | Earlier standalone rule module retained in repository; aligned with annualized LTI and three-tier statuses, not imported at runtime by `app.py`. |
@@ -36,7 +36,7 @@ The system issues one of three mutually distinct statuses:
 ## 3. End-to-End Application Lifecycle
 
 1. **Authentication:** Customers register/sign in with email & password (`/api/register`, `/api/login`) or phone OTP (`/api/send_otp`, `/api/verify_otp`). Bank officers sign in with role `admin`. Sessions are stored in signed HTTP-only cookies.
-2. **Application & What-If Simulation:** As the customer fills `frontend/src/main.jsx`'s loan form, debounced calls to `/api/simulate` run the full prediction pipeline without persisting to SQLite so the user sees live EMI, DTI, status, and risk score previews.
+2. **Application & What-If Simulation:** As the customer fills `frontend/src/main.jsx`'s loan form, debounced calls to `/api/simulate` run the full prediction pipeline without persisting to PostgreSQL so the user sees live EMI, DTI, status, and risk score previews.
 3. **Submission & Persistence:** Submitting calls `/api/predict`, which executes validation, feature engineering, pre-model affordability checks, Random Forest inference, and `underwriting_engine.evaluate`, stores the full outcome in `loans`, and returns the JSON credit memo.
 4. **Explainability & Guidance:** Responses include `reasons`, `suggestions`, `top_factors`, `fraud_flags`, `underwriting.triggered_rules`, and `underwriting.recommendations`. Calling `/api/suggestions` simulates tenure extension, loan reduction, and debt paydown variants.
 5. **Portfolio & Model Monitoring:** Admins view aggregate approval rates, high-risk applications, duplicate email checks, and employment breakdowns via `/api/admin/stats`, plus model evaluation metrics and confusion matrix via `/api/model-insights`.
