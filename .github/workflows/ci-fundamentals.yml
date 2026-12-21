@@ -1,0 +1,59 @@
+name: SmartLoan CI
+
+on:
+  push:
+    branches: [main, ci/task1-workflow-lab]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  backend-tests:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: smartloan_user
+          POSTGRES_PASSWORD: ci-only-password
+          POSTGRES_DB: smartloan_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U smartloan_user -d smartloan_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      APP_ENV: development
+      DATABASE_URL: postgresql://smartloan_user:ci-only-password@127.0.0.1:5432/smartloan_test
+      TEST_DATABASE_URL: postgresql://smartloan_user:ci-only-password@127.0.0.1:5432/smartloan_test
+      PYTHONPATH: .
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m pip install -r requirements.txt
+      - run: python -W error::ResourceWarning -W error::UserWarning -m unittest discover -s tests -v
+
+  frontend-build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run build
