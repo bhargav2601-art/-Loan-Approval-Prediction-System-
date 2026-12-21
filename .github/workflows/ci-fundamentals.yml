@@ -1,0 +1,11 @@
+name: SmartLoan CI Fundamentals
+
+on:
+  push:
+    branches: [ci/task1-workflow-lab]
+
+jobs:
+  explain:
+    runs-on: ubuntu-latest
+     steps:
+      - run: echo "Learning GitHub Actions"
