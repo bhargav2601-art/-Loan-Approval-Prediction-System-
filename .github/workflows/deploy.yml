@@ -1,6 +1,9 @@
 name: SmartLoan deploy
 
 on:
+  workflow_run:
+    workflows: ["SmartLoan CI"]
+    types: [completed]
   workflow_dispatch:
     inputs:
       simulate_failure:
@@ -11,14 +14,25 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: smartloan-production-deploy
+  cancel-in-progress: false
+
 jobs:
   deploy:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
       AWS_REGION: ap-southeast-2
       INSTANCE_ID: i-00e05c1bbc42fa76a
-      TARGET_SHA: ${{ github.sha }}
+      TARGET_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
       SIMULATE_FAILURE: ${{ inputs.simulate_failure && '1' || '0' }}
 
     steps:
