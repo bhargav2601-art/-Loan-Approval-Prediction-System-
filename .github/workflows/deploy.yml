@@ -1,0 +1,72 @@
+name: SmartLoan deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      simulate_failure:
+        description: "Test rollback before restarting the service"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      AWS_REGION: ap-southeast-2
+      INSTANCE_ID: i-00e05c1bbc42fa76a
+      TARGET_SHA: ${{ github.sha }}
+      SIMULATE_FAILURE: ${{ inputs.simulate_failure && '1' || '0' }}
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy through Systems Manager
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$SIMULATE_FAILURE" == 0 || "$SIMULATE_FAILURE" == 1 ]]
+
+          remote_command="sudo -u ec2-user bash -c 'cd /home/ec2-user/-Loan-Approval-Prediction-System- && git fetch origin main && git show ${TARGET_SHA}:scripts/deploy-smartloan.sh > /tmp/smartloan-deploy-${TARGET_SHA}.sh && SMARTLOAN_DEPLOY_TEST_FAIL=${SIMULATE_FAILURE} bash /tmp/smartloan-deploy-${TARGET_SHA}.sh ${TARGET_SHA}'"
+          jq -n --arg command "$remote_command" '{commands:[$command]}' > /tmp/ssm-parameters.json
+
+          command_id=$(aws ssm send-command \
+            --region "$AWS_REGION" \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name AWS-RunShellScript \
+            --timeout-seconds 1800 \
+            --parameters file:///tmp/ssm-parameters.json \
+            --query 'Command.CommandId' --output text)
+
+          for attempt in {1..120}; do
+            status=$(aws ssm get-command-invocation \
+              --region "$AWS_REGION" \
+              --command-id "$command_id" \
+              --instance-id "$INSTANCE_ID" \
+              --query Status --output text 2>/dev/null) || { sleep 10; continue; }
+
+            case "$status" in
+              Success)
+                aws ssm get-command-invocation --region "$AWS_REGION" \
+                  --command-id "$command_id" --instance-id "$INSTANCE_ID" \
+                  --query StandardOutputContent --output text
+                exit 0 ;;
+              Failed|TimedOut|Cancelled)
+                aws ssm get-command-invocation --region "$AWS_REGION" \
+                  --command-id "$command_id" --instance-id "$INSTANCE_ID" \
+                  --query '[StandardOutputContent,StandardErrorContent]' --output text
+                exit 1 ;;
+            esac
+            sleep 10
+          done
+          echo "Deployment command did not finish in time"
+          exit 1
