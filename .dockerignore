@@ -1,0 +1,15 @@
+.git
+.github
+.env*
+**/.env*
+*.pem
+**/*.pem
+venv
+.venv
+**/__pycache__
+**/*.pyc
+frontend/node_modules
+frontend/dist
+docs
+tests
+*.log
